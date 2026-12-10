@@ -101,15 +101,6 @@ def _nbytes(blocks) -> int:
     return sum(t.numel() * t.element_size() for b in blocks for t in b[1:] if torch.is_tensor(t))
 
 
-def _popc(words: torch.Tensor) -> torch.Tensor:
-    """The bits set in each int32 word, as int64."""
-    v = words.to(torch.int64) & 0xFFFFFFFF
-    v = v - ((v >> 1) & 0x55555555)
-    v = (v & 0x33333333) + ((v >> 2) & 0x33333333)
-    v = (v + (v >> 4)) & 0x0F0F0F0F
-    return ((v * 0x01010101) & 0xFFFFFFFF) >> 24
-
-
 class Tiles:
     """A module's row blocks as one matrix for compact.cu: 8 x 8 pieces, each a 64-bit mask and its kept values, in
     the order the kernel reads them; woff: where each warp's values of each chunk of columns start."""

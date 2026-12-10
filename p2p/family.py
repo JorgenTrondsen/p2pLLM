@@ -90,20 +90,44 @@ def split_group(module: nn.Module, p: Projection):
 
 
 @contextlib.contextmanager
-def restored_state(*layers: nn.Module):
+def restored_state(*layers: nn.Module, verify: bool = False):
     """Undo what running a copy, or a verify pass more than once (p2p.stream: SGLang's tree convolution moves the conv
-    state on), does to linear-attention layers' conv and recurrent state at this batch's slots. Attention layers need
-    nothing: the real layer overwrites the copy's K/V for the current token."""
-    linear = [layer for layer in layers if hasattr(layer, "linear_attn")]
-    if not linear:
+    state on), does to linear-attention layers' conv and recurrent state at this batch's slots; verify: a verify pass,
+    which leaves the recurrent state alone (disable_state_update). Attention layers need nothing: the real layer
+    overwrites the copy's K/V for the current token."""
+    states, slots = _states(layers)
+    if not states:
         yield
         return
-    from sglang.srt.model_executor.forward_context import get_attn_backend
-    backend = get_attn_backend()
-    backend = getattr(backend, "linear_attn_backend", backend)
-    slots = backend.forward_metadata.mamba_cache_indices.long()
-    states = [backend.req_to_token_pool.mamba2_layer_cache(layer.layer_id) for layer in linear]
-    saved = [(t, t[slots].clone()) for state in states for t in (*state.conv, state.temporal)]
+    saved = [(t, t[slots]) for state in states for t in (*state.conv, *(() if verify else (state.temporal,)))]
     yield
     for t, values in saved:
         t[slots] = values
+
+
+def written(*layers: nn.Module, fb=None) -> list:
+    """Copies of the linear-attention state these layers' calls leave on the batch fb: conv and recurrent state at its
+    slots and, on a verify pass, what SGLang keeps of it until its commit: the first step in its per-step scratch (its
+    rows by position in the batch, or pipelined by request, as SGLang keeps them now). A projection that feeds the state
+    feeds every step."""
+    from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+    states, slots = _states(layers)
+    out = [t[slots].clone() for state in states for t in (*state.conv, state.temporal)]
+    if fb is None or not fb.forward_mode.is_target_verify():
+        return out
+    rows = fb.req_pool_indices if pp_spec_stable_rows_enabled() else slice(len(slots))
+    for state in states:
+        out += [t[rows, 0].clone() for t in (state.intermediate_ssm, *state.intermediate_conv_window) if t is not None]
+    return out
+
+
+def _states(layers) -> tuple:
+    """([SGLang's linear-attention state of each RadixLinearAttention in layers], this batch's slots in it)."""
+    linear = [m for layer in layers for m in layer.modules() if type(m).__name__ == "RadixLinearAttention"]
+    if not linear:
+        return [], None
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+    backend = get_attn_backend()
+    backend = getattr(backend, "linear_attn_backend", backend)
+    pool = backend.req_to_token_pool
+    return [pool.mamba2_layer_cache(m.layer_id) for m in linear], backend.forward_metadata.mamba_cache_indices.long()

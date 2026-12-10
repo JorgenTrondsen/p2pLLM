@@ -83,9 +83,10 @@ def load(path: str) -> tuple:
         return {k: h.get_tensor(k) for k in h.keys()}, json.loads(h.metadata()["p2p"])
 
 
-def install_replica(model, file: str, form: str = "compact") -> dict:
-    """Replace a copied layer's projections with the replica in file and return its metadata: compact as their
-    modules' quant_method, or expanded (form "dense", a check)."""
+def install_replica(model, file: str, form: str = "compact", device=None) -> dict:
+    """Replace a copied layer's projections with the replica in file, on device (by default where they are), and return
+    its metadata: compact as their modules' quant_method, or expanded (form "dense", a check). The weights replaced are
+    let go, not written over: a rank keeps the copied layer's exact rows from them (p2p.route)."""
     import torch.nn as nn
     tensors, meta = load(file)
     layer = family.layers(model)[meta["layer"]]
@@ -96,25 +97,27 @@ def install_replica(model, file: str, form: str = "compact") -> dict:
         path, param = where[key]
         module = modules[path]
         w = getattr(module, param)
+        at = device or w.device
         parts = []
         for p, rows, k in info["blocks"]:
             block = ("dense", tensors[f"{key}:{p}:dense"]) if k == 0 else \
                 ("sparse", tensors[f"{key}:{p}:values"], tensors[f"{key}:{p}:mask"], info["cols"])
-            parts.append((first(projections[p]), tuple(t.to(w.device, w.dtype if t.is_floating_point() else t.dtype)
+            parts.append((first(projections[p]), tuple(t.to(at, w.dtype if t.is_floating_point() else t.dtype)
                                                        if torch.is_tensor(t) else t for t in block)))
         parts = [b for _, b in sorted(parts, key=lambda x: x[0])]
         if form == "dense" or all(b[0] == "dense" for b in parts):     # nothing compact: SGLang's own method runs it
-            w.data.copy_(torch.cat([compact.expand(b) for b in parts], dim=-2))
+            setattr(module, param, nn.Parameter(torch.cat([compact.expand(b) for b in parts], dim=-2), requires_grad=False))
         elif param == "weight":
             module.quant_method = compact.Compact(parts)
-            module.weight = nn.Parameter(w.new_empty(w.shape[0], 0), requires_grad=False)
+            module.weight = nn.Parameter(torch.empty(w.shape[0], 0, dtype=w.dtype, device=at), requires_grad=False)
         else:
             experts.setdefault(path, {})[param] = parts
     for path, weights in experts.items():
         module = modules[path]
         module.quant_method = compact.CompactMoE(module.quant_method, weights)
         for param in weights:
-            setattr(module, param, nn.Parameter(getattr(module, param).new_empty(0), requires_grad=False))
+            w = getattr(module, param)
+            setattr(module, param, nn.Parameter(torch.empty(0, dtype=w.dtype, device=device or w.device), requires_grad=False))
     torch.cuda.empty_cache()
     return meta
 

@@ -38,7 +38,7 @@ def main() -> None:
     for where in ("one", "spread"):
         extra = {}
         if where == "spread":
-            os.environ.update(P2P_PP_COMM="fused", P2P_PP_SPREAD=a.spread, P2P_PP_SPLIT=a.split, P2P_PP_PLAN=a.plan,
+            os.environ.update(P2P_PP_SPREAD=a.spread, P2P_PP_SPLIT=a.split, P2P_PP_PLAN=a.plan,
                               P2P_PP_CALIB=a.calib)
             if a.replicas:
                 os.environ.update(P2P_PP_REPLICAS=a.replicas, P2P_PP_REPLICA_FORM=a.replica_form)

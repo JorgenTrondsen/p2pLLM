@@ -20,9 +20,12 @@ def _items(a, tok) -> list:
 
 
 def _prepare(a) -> None:
-    """Shapes, exact solutions, calibration sums and the reference, each only if missing."""
+    """Shapes, the replicas' exact rows (_state), exact solutions, calibration sums and the reference, each only if
+    missing."""
     with open_model(a) as m:
         m.rpc("p2p_shapes", path=f"{a.out}/shapes.json")
+        if not os.path.exists(f"{a.out}/state.json"):
+            _state(a, m)
         if not glob.glob(a.solutions):
             rows = data.load(a.data)[:a.n]
             outs = m.generate([data.prompt_ids(m.tok, r["question"]) for r in rows], a.max_sol)
@@ -35,13 +38,29 @@ def _prepare(a) -> None:
             m.record_reference(_items(a, m.tok), a.reference)
 
 
+def _state(a, m) -> None:
+    """state.json: per kind of layer, the share of a copied layer's projections its replica's node holds exact as well,
+    for that layer's K/V or state (p2p.replica.needed), found on a few passes with one layer of each kind copied whole."""
+    shapes = {int(i): s for i, s in json.load(open(f"{a.out}/shapes.json")).items()}
+    types, groups, taken = search.kinds([shapes[i] for i in sorted(shapes)]), [], set()
+    for t in dict.fromkeys(types):
+        i = next((i for i in range(len(types) - 1) if types[i] == t and not {i, i + 1} & taken), None)
+        if i is not None:
+            groups, taken = sorted(groups + [[i, i + 1]]), taken | {i, i + 1}
+    m.rpc("p2p_plan", plan={"model": a.model, "groups": groups,
+                            "keep": {str(g[0]): dict.fromkeys(shapes[g[0]]["proj"], 100) for g in groups}})
+    m.generate([data.prompt_ids(m.tok, data.load(a.data)[0]["question"])], 4)
+    m.rpc("p2p_state", path=f"{a.out}/state.json")
+    m.rpc("p2p_plan", plan=None)
+
+
 def _setup(a) -> None:
     a.calib = a.calib or f"{a.out}/calib.pt"
     a.solutions = a.solutions or f"{a.out}/solutions.jsonl"
     a.reference = f"{a.out}/reference_{a.n}_{a.max_sol}_{a.min_sol}.pt"
     a.results = f"{a.out}/passes{a.draft_k}" if a.draft_k else f"{a.out}/results"     # the two never mix
     os.makedirs(a.out, exist_ok=True)
-    needed = [f"{a.out}/shapes.json", a.reference] + ([a.calib] if a.calib_text else [])
+    needed = [f"{a.out}/shapes.json", f"{a.out}/state.json", a.reference] + ([a.calib] if a.calib_text else [])
     if not glob.glob(a.solutions) or not all(map(os.path.exists, needed)):
         parallel(a, _prepare, [(a,)])
 
@@ -93,8 +112,8 @@ def _arm(model: str, start: int, n: int, shape: dict, keep: dict, name: str = ""
 
 
 def _refined(a, run, job: tuple) -> tuple:
-    start, n, shape, keep = job
-    return search.refine(lambda k: run(_arm(a.model, start, n, shape, k))["kl"], shape, a.replica_size, keep, a.refine_rounds)
+    start, n, shape, keep, cap = job
+    return search.refine(lambda k: run(_arm(a.model, start, n, shape, k))["kl"], shape, cap, keep, a.refine_rounds)
 
 
 def _refine(a, jobs: list, k: int) -> None:
@@ -104,7 +123,7 @@ def _refine(a, jobs: list, k: int) -> None:
 
 
 def refine(a, jobs: list) -> list:
-    """(keep, KL) per job (start, n, shape, keep) after search.refine, its measurements spread over the workers. The
+    """(keep, KL) per job (start, n, shape, keep, cap) after search.refine, its measurements spread over the workers. The
     search is replayed on the saved results, so a finished one costs nothing and a stopped one resumes."""
     def replay():
         got = _results(a)
@@ -126,7 +145,10 @@ def scan(a) -> int:
     shapes = {int(i): s for i, s in json.load(open(f"{a.out}/shapes.json")).items()}
     types = search.kinds([shapes[i] for i in sorted(shapes)])
     L, shape_of = len(types), {t: shapes[types.index(t)]["proj"] for t in types}
-    recipes = {t: search.splits(shape_of[t], a.replica_size) for t in shape_of}
+    exact = {types[int(i)]: share for i, share in json.load(open(f"{a.out}/state.json")).items()}
+    cap = {t: a.replica_size - exact.get(t, 0.0) for t in shape_of}     # a replica's node holds those rows exact too
+    print("replica budget by kind of layer, less its exact rows:", json.dumps(cap), flush=True)
+    recipes = {t: search.splits(shape_of[t], cap[t]) for t in shape_of}
     reps = search.representatives(types)
 
     def arm(start: int, n: int, name: str) -> dict:
@@ -145,7 +167,7 @@ def scan(a) -> int:
     got = measure(a, stage1 + sweep)
     options = {}
     for r in (got[x["name"]] for x in stage1[1:] + sweep):     # the menu's arms only, so later stages never move the plan
-        if r["size"] <= a.replica_size + 1e-9:
+        if r["size"] <= cap[types[r["start"] + r["n"] - 2]] + 1e-9:
             options.setdefault((r["start"], r["n"]), {})[r["name"]] = (r["size"], max(0.0, r["kl"] - floor))
     best = search.tilings(L, options, a.candidates).get(a.steps)
     if not best:
@@ -160,7 +182,7 @@ def scan(a) -> int:
     print(f"kept {whole[i]['name']}, {i + 1} of {len(best)} by summed KL", flush=True)
     if a.refine_rounds:
         groups = [(s, n, name) for s, n, name in best[i][2] if n > 1]
-        found = refine(a, [(s, n, shape_of[types[s + n - 2]], keep_of(name)) for s, n, name in groups])
+        found = refine(a, [(s, n, shape_of[types[s + n - 2]], keep_of(name), cap[types[s + n - 2]]) for s, n, name in groups])
         w = _whole(a.steps, search.plan(a.model, [(s, n, j) for j, (s, n, _) in enumerate(groups)], lambda j: found[j][0]))
         measured = measure(a, [w])[w["name"]]["kl"]
         print(f"refined splits: measured KL {measured:.5f} against {kl:.5f}, {'kept' if measured < kl else 'dropped'}", flush=True)

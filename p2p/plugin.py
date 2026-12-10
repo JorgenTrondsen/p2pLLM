@@ -24,8 +24,6 @@ class _State:
     reference = {}             # {rid: [final hidden state per solution token after the first]}
     recording = False
     kl = agree = tokens = 0
-    tree_scores = None        # P2P_TREES: the scores of the last tree the drafter organized
-    tree_pool = None          # P2P_TREES: every candidate the drafter considered for it
 
 
 S = _State()
@@ -101,34 +99,6 @@ def _score(rows: list, logits) -> None:
     S.tokens += len(rows)
 
 
-def _scores(original, score_list, token_list, parents_list, num_draft_token):
-    """P2P_TREES: the drafter's score (the product of its probabilities along the path) of each node a pass verifies, and
-    every candidate its beam search considered: their tokens, scores, and SGLang's parent list (candidate j's parent is
-    candidate parents[j // topk], -1 the root)."""
-    out = original(score_list, token_list, parents_list, num_draft_token)
-    scores = torch.cat(score_list, dim=1).flatten(1)
-    S.tree_scores = scores.gather(1, out[1])
-    S.tree_pool = scores, torch.cat(token_list, dim=1), out[0]
-    return out
-
-
-def _tree(original, bonus_tokens, parent_list, top_scores_index, draft_tokens, seq_lens, *args, **kwargs):
-    """P2P_TREES: each pass's tree, as SGLang lays it out to verify, a line per request to <dir>/trees_<pid>.jsonl: its
-    tokens (the root first), each node's first child and next sibling (-1: none), the scores of all but the root, and the
-    request's length without them (bench/pp/trees.py); and the pool of candidates it was chosen from (_scores)."""
-    out = original(bonus_tokens, parent_list, top_scores_index, draft_tokens, seq_lens, *args, **kwargs)
-    tokens, nxt, sib = out[5], out[3], out[4]
-    n = tokens.numel() // seq_lens.numel()
-    with open(os.path.join(os.environ["P2P_TREES"], f"trees_{os.getpid()}.jsonl"), "a") as f:
-        for i, length in enumerate(seq_lens.tolist()):
-            f.write(json.dumps({"length": length, "tokens": tokens[i * n:(i + 1) * n].tolist(),
-                                "next": nxt.view(-1, n)[i].tolist(), "sibling": sib.view(-1, n)[i].tolist(),
-                                "scores": S.tree_scores[i].float().tolist(),
-                                "pool": {"scores": S.tree_pool[0][i].float().tolist(), "tokens": S.tree_pool[1][i].tolist(),
-                                         "parents": S.tree_pool[2][i].tolist()}}) + "\n")
-    return out
-
-
 def _without_pp(original, worker, batch, *args, pp_proxy_tensors=None, **kwargs):
     """SGLang 0.5.23 passes pp_proxy_tensors (None without pipeline parallelism) to every drafting worker, but the one for
     Gemma 4's assistant (FROZEN_KV_MTP) takes no such argument."""
@@ -164,6 +134,25 @@ def p2p_shapes(self, path: str) -> None:
     from p2p import family
     out = {str(i): {"type": type(layer).__name__, "proj": {n: p.shape for n, p in family.projections(layer).items()}}
            for i, layer in enumerate(_layers(self))}
+    if _on_rank0(self):
+        json.dump(out, open(path, "w"))
+
+
+def p2p_state(self, path: str) -> None:
+    """{copied layer: the share of its projections' weights that its replica's node holds exact too, the blocks its K/V
+    or linear-attention state come from (p2p.replica.needed)} -> path, for the layers copied on the passes run since
+    the plan was installed."""
+    from p2p import family, replica
+    out = {}
+    for i, layer in enumerate(_layers(self)):
+        found = replica._FOUND.get(id(layer))
+        if not found or not found[1]:
+            continue
+        blocks = replica.inputs(layer)
+        held = sum((e - s) * layer.get_submodule(at).weight.shape[-1]
+                   for at, which in found[0].items() for j, (s, e) in enumerate(blocks[at]) if j in which)
+        tensors = {(p.path, p.param) for p in family.projections(layer).values()}
+        out[str(i)] = held / sum(getattr(layer.get_submodule(m), param).numel() for m, param in tensors)
     if _on_rank0(self):
         json.dump(out, open(path, "w"))
 
@@ -224,9 +213,8 @@ def p2p_result(self, path: str) -> None:
 
 
 def install() -> None:
-    from p2p import pp, route
-    pp.install_launcher()                   # in the process that launches the schedulers: their GPUs, their sockets
-    route.install_launcher()
+    from p2p import route
+    route.install_launcher()                # in the process that launches the schedulers: their sockets, queues
     if "sglang.srt.managers.scheduler" not in sys.modules:         # this process doesn't run the model
         return
     from sglang.srt.managers.scheduler import Scheduler
@@ -236,10 +224,7 @@ def install() -> None:
     HookRegistry.register("sglang.srt.speculative.frozen_kv_mtp_worker_v2.FrozenKVMTPWorkerV2.forward_batch_generation",
                           _without_pp, HookType.AROUND)
     HookRegistry.register("sglang.srt.speculative.ngram_worker.NGRAMWorker._prepare_draft_tokens", _drafts, HookType.AROUND)
-    if os.environ.get("P2P_TREES"):
-        HookRegistry.register("sglang.srt.speculative.eagle_utils.organize_draft_results", _scores, HookType.AROUND)
-        HookRegistry.register("sglang.srt.speculative.eagle_utils.build_tree_kernel_efficient", _tree, HookType.AROUND)
-    for fn in (p2p_start, p2p_shapes, p2p_calibrate, p2p_load_calibration, p2p_prepare, p2p_plan, p2p_record,
+    for fn in (p2p_start, p2p_shapes, p2p_state, p2p_calibrate, p2p_load_calibration, p2p_prepare, p2p_plan, p2p_record,
                p2p_save_reference, p2p_load_reference, p2p_result):
         setattr(Scheduler, fn.__name__, fn)
     from p2p import pp, prepare, route, stream

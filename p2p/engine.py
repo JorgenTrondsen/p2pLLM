@@ -9,7 +9,8 @@ import tempfile
 
 SETTINGS = dict(disable_cuda_graph=True,       # our hooks need eager execution
                 disable_overlap_schedule=True, disable_radix_cache=True, schedule_policy="fcfs", log_level="warning",
-                enable_multimodal=False)       # text only: skips the vision tower, about 1 GiB
+                enable_multimodal=False,       # text only; and a model that reads language_model_only (Qwen3.5's family)
+                json_model_override_args=json.dumps({"language_model_only": True}))   # builds no vision tower: 0.9 GB
 
 
 class Model:
@@ -74,11 +75,13 @@ def solution(o: dict) -> list:
     return o["output_ids"][:-1] if o["meta_info"]["finish_reason"]["type"] == "stop" else o["output_ids"]
 
 
-def speculative(model: str, draft: str, k: int, topk: int = 1, tokens: int = 0) -> dict:
+def speculative(model: str, draft: str, k: int, topk: int = 1, tokens: int = 0, token_map: str = "") -> dict:
     """SGLang's speculative decoding, drafting k tokens deep a pass: with the checkpoint's own MTP layer ("mtp"), a
     native drafter shipped as its own checkpoint ("mtp:PATH", such as Gemma 4's assistant), or a small model of the same
     vocabulary (its path). A chain by default; with topk > 1 a tree, each step keeping topk candidates, of which the
-    pass verifies the tokens likeliest (tokens, root included). "forced": forced requests draft their own solution (plugin._drafts), for scoring in passes."""
+    pass verifies the tokens likeliest (tokens, root included). token_map: a file of the token ids the drafter's
+    output head reads (SGLang's speculative_token_map; bench/pp/hot_tokens.py writes one); the model still verifies over
+    its whole vocabulary. "forced": forced requests draft their own solution (plugin._drafts), for scoring in passes."""
     if not draft or not k:
         return {}
     if draft == "forced":
@@ -86,14 +89,15 @@ def speculative(model: str, draft: str, k: int, topk: int = 1, tokens: int = 0) 
     native = draft == "mtp" or draft.startswith("mtp:")
     return dict(speculative_algorithm="EAGLE" if native else "STANDALONE",
                 speculative_draft_model_path=model if draft == "mtp" else draft.removeprefix("mtp:"),
-                speculative_num_steps=k, speculative_eagle_topk=topk, speculative_num_draft_tokens=tokens or k + 1)
+                speculative_num_steps=k, speculative_eagle_topk=topk, speculative_num_draft_tokens=tokens or k + 1,
+                **({"speculative_token_map": token_map} if token_map else {}))
 
 
 def open_model(a):
     """A model that shuts down on any error: its scheduler processes would otherwise keep the run alive, doing nothing."""
     extra = {"max_total_tokens": a.max_total_tokens} if a.max_total_tokens else {}
     extra |= speculative(a.model, getattr(a, "draft", ""), getattr(a, "draft_k", 0), getattr(a, "draft_topk", 1),
-                         getattr(a, "draft_tokens", 0))
+                         getattr(a, "draft_tokens", 0), getattr(a, "token_map", ""))
     return contextlib.closing(Model(a.model, tp=a.tp, batch=a.batch, mem_fraction_static=a.mem_fraction, **extra))
 
 

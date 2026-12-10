@@ -25,7 +25,12 @@ def test_scan_then_eval(tmp_path, kind):
     plan = json.load(open(f"{scan}/plan.json"))
     assert 8 - sum(len(g) - 1 for g in plan["groups"]) == 6
     shapes = json.load(open(f"{scan}/shapes.json"))
-    assert all(search.size(shapes[i]["proj"], keep) <= 0.4 for i, keep in plan["keep"].items())
+    # a replica's node holds the copied layer's rows its K/V or state come from too, exact, which the budget counts
+    state, types = json.load(open(f"{scan}/state.json")), search.kinds([shapes[str(i)] for i in range(len(shapes))])
+    held = {types[int(i)]: share for i, share in state.items()}
+    print(f"\nexact rows a replica's node holds, by kind of layer: {held}")
+    assert set(held) == set(types) and all(0 < share < 0.4 for share in held.values()), held
+    assert all(search.size(shapes[i]["proj"], keep) + held[types[int(i)]] <= 0.4 for i, keep in plan["keep"].items())
     assert kind != "qwen3_5_moe" or all(keep["egate"] < 100 for keep in plan["keep"].values())
 
     assert main(["eval", *common, "--out", exact, "--max-new", "8"]) == 0
