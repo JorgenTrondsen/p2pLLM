@@ -1,10 +1,10 @@
 """One request at a time through SGLang's pipeline parallelism: ms per token and per pass.
 
     bench/pp/netns.sh D python bench/pp/bench.py --model M --pp 4 --out results.jsonl [--draft mtp]
-        [--plan plan.json [--calib calib.pt] [--spread 0 [--split 4] [--replicas dir]]] [--partition 1,1,2,4] [--gsm8k n]
+        [--plan plan.json [--spread 0 [--split 4]]] [--partition 1,1,2,4] [--gsm8k n]
         [--together 2]
 
---plan installs a plan (without --calib it must keep every weight); --spread and --split place it on the ranks
+--plan installs a plan; --spread and --split place it on the ranks
 (p2p.route), --partition sets the layers per rank otherwise. ms per token = (time for 96 new tokens - time for 32) / 64,
 median of --repeats; with drafting, ms per pass likewise from SGLang's verify-pass counts. The prompt is 32 random
 tokens, or the first n GSM8K questions, whose drafts are accepted as real text's are. --together then sends the prompts
@@ -38,12 +38,9 @@ def arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--watchdog-timeout", type=float, default=300.0, help="SGLang's: s a scheduler may go without a "
                    "step (a rank's first streamed pass compiles every piece length, up to 30 s each)")
     p.add_argument("--plan", default="")
-    p.add_argument("--calib", default="")
     p.add_argument("--spread", default="")
     p.add_argument("--split", default="")
     p.add_argument("--partition", default="")
-    p.add_argument("--replicas", default="", help="replicas prepared ahead of time (p2p replicas), for --spread")
-    p.add_argument("--replica-form", default="compact")
     p.add_argument("--batch", type=int, default=4, help="SGLang's max running requests (drafting on one GPU: 1, as its "
                    "linear-attention state is kept per request and drafted token)")
     p.add_argument("--cuda-graph", action="store_true", help="SGLang's CUDA graphs (no plan: our routing runs eager)")
@@ -57,10 +54,6 @@ def engine(a):
     """The deployment that a's options describe, started, with its plan installed."""
     if a.spread:
         os.environ["P2P_PP_SPREAD"], os.environ["P2P_PP_PLAN"], os.environ["P2P_PP_SPLIT"] = a.spread, a.plan, a.split
-        if a.calib:
-            os.environ["P2P_PP_CALIB"] = a.calib            # a rank that runs pruned groups whole installs them at start
-    if a.replicas:
-        os.environ["P2P_PP_REPLICAS"], os.environ["P2P_PP_REPLICA_FORM"] = a.replicas, a.replica_form
     if a.partition:
         os.environ["SGLANG_PP_LAYER_PARTITION"] = a.partition
     if a.draft:
@@ -72,8 +65,6 @@ def engine(a):
               **({"pp_max_micro_batch_size": a.micro_batch} if a.micro_batch else {}),
               **({"chunked_prefill_size": a.chunked_prefill} if a.chunked_prefill else {}),
               **speculative(a.model, a.draft, a.draft_k if a.draft else 0, a.draft_topk, a.draft_tokens, a.token_map))
-    if a.calib:
-        m.rpc("p2p_load_calibration", path=a.calib)
     if a.plan:
         m.rpc("p2p_plan", plan=json.load(open(a.plan)))
     if a.spread and a.draft:
@@ -166,7 +157,7 @@ def main() -> None:
     last = {n: last[timed[-1], n] for n in (32, 96)}
     row = {"model": a.name or os.path.basename(a.model.rstrip("/")), "pp": a.pp, "draft": a.draft,
            "plan": a.plan, "spread": a.spread, "split": a.split, "partition": a.partition,
-           "replicas": a.replica_form if a.replicas else "", "cuda_graph": a.cuda_graph,
+           "cuda_graph": a.cuda_graph,
            "draft_k": a.draft_k if a.draft else 0, "draft_topk": a.draft_topk, "draft_tokens": a.draft_tokens, "token_map": a.token_map, "delay_ms": float(os.environ.get("P2P_NET_DELAY_MS", "nan")),   # netns.sh's
            "gsm8k": a.gsm8k, "stream": os.environ.get("P2P_PP_STREAM", ""), "early": os.environ.get("P2P_PP_EARLY", "1"),
            "mbps": float(os.environ.get("P2P_PP_MBPS", "0") or 0),

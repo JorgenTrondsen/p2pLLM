@@ -3,8 +3,7 @@
 A prompt goes round the ranks on links of its own (gloo, CPU threads): each rank runs its pieces as they come, into a
 slot set aside for prompts, and sends its rows on. Once it is back the head samples its first token, streams it, and
 lets the request straight into decode, every stage in the same round: its prefill is no pass, as each rank copies what
-it made into the request's memory (_straight). The copied layer's K/V or state reaches its replica's rank sent, or made
-there from that layer's input, whichever is fewer bytes. Prompts that begin with a kept one (a chat's next turn) start
+it made into the request's memory (_straight). Prompts that begin with a kept one (a chat's next turn) start
 from it (P2P_PP_PREFIX). Requests let in go into a microbatch of their own while the head keeps up, else join one
 (P2P_PP_PAIR). Only plainly sampled requests go round so; the others, and prompts longer than the slots, go in the loop.
 """
@@ -23,7 +22,7 @@ import torch
 import torch.distributed as dist
 
 from p2p import pp, route, stream
-from p2p.route import S, partners, sources, targets
+from p2p.route import S, sources, targets
 
 OOB_CHUNK = 64 << 10         # bytes of a prompt's rows a send; the uplink taken a slice at a time (8 KB: long +66%)
 OOB_ROW_FRAMES = (10 << 20) // OOB_CHUNK    # receives kept posted on a rows link (10 MB: more than a round trip
@@ -31,8 +30,6 @@ OOB_HEADS = OOB_ROW_FRAMES   # carries at 150 Mbit/s), and prompts' headers
 OOB_RID = 256                # the most bytes of a request's rid whose prompt goes round
 OOB_PATIENCE = 30.0          # the s a prompt waiting for cells is passed by shorter ones
 OOB_HEAD_ROWS = 2048         # the head's prompts' rows not yet sent beyond which it starts no longer one
-OOB_STATE_PART = 256 << 10   # the bytes of a linear-attention state's message, so other prompts' pieces go between
-OOB_ROW_CODED = 0.7          # a prompt's rows' coded share of their bytes (0.69 measured)
 OOB_BATCH_ROWS = 256         # the most rows of prompts' pieces one forward takes
 TAG_HEAD, TAG_ROWS = 1, 2    # a rows link's gloo tags: prompts' headers, their rows
 OOB_HEAD_INTS = 9            # a prompt's header's ints (_header)
@@ -45,7 +42,6 @@ SWITCH = 0.0002              # the s a thread holding the GIL keeps it while ano
 PREFIX_TOKENS = 65536        # cells of the prompts kept (P2P_PP_PREFIX), shared
 PREFIX_BACK = 8              # a kept prompt's last tokens not kept (a chat template writes a turn's opening again)
 PREFIX_MIN = 256             # the fewest tokens a kept prompt has
-PROMPT_STATE = "auto"        # the copied layer's K/V or state for a prompt: sent where less, else made (tests: force)
 
 
 class _State:
@@ -61,8 +57,7 @@ class _State:
     prompts = {}              # per request: its prompt as run here (a rank) or come back (the head), till its prefill
     owner = {}                # a rank: per slot, the request whose prompt holds it until its prefill copies it
     template = None           # an extend of SGLang's loop, which prompts' pieces are made from (_fb)
-    leaves = None             # what the copied layer leaves a prompt (_left)
-    forward = twin = False    # prompts' pieces run; the replica's rank runs one from the copied layer's input
+    forward = False           # prompts' pieces run
     cu = [0]                  # the prompts' pieces a forward runs: their rows' bounds (_fla_indexed)
     in_forward = busy = False   # the target model's forward runs; the pump runs (_pump)
     straight = {}             # per request let in straight into decode: (its first token, its first pass's rows)
@@ -71,7 +66,7 @@ class _State:
     prefixed, keeps = {}, {}  # per request let in: (kept prompt, tokens) it starts from; where its prompt is kept
     pc_cells = pc_mamba = None      # the kept prompts' cells and linear-attention slots
     pc_at, pc_done = {}, {}   # per kept prompt: (its first cell, its tokens) as kept here; the last keep done here
-    pieces = collections.Counter()  # what ran, which tests check (route.p2p_held)
+    pieces = collections.Counter()  # what ran, which tests check (diag.p2p_held)
     # The head.
     ok = False                # a prefill has gone round in the loop, so every rank has a template
     wait = collections.deque()      # requests held back, in order, each with whether its prompt goes round
@@ -379,7 +374,7 @@ def _receiver(src: int) -> None:
     torch.cuda.set_device(me.device)        # (pinned rows made here: no context on another GPU)
     heads = _Ring(group, peer, TAG_HEAD, P.head_bytes, OOB_HEADS)
     frames = _Ring(group, peer, TAG_ROWS, OOB_CHUNK, OOB_ROW_FRAMES)
-    coming = {}                             # request: its prompt whose pieces (and its state's parts) come
+    coming = {}                             # request: its prompt whose pieces come
     P.rx.append(coming)
     while True:
         rid, slot, cell, n, i, kept = _unheader(heads.take())
@@ -389,20 +384,12 @@ def _receiver(src: int) -> None:
             coming[rid] = p = _expect(rid, slot, cell, n, src, kept)
             P.heard.put(p)
         p = coming[rid]
-        assert p["got"] + p["state_got"] == i, f"piece {i} of {rid} came for its {p['got']} + {p['state_got']}"
-        bounds, parts = p["bounds"], p["parts"]
-        piece = i if not parts or i < _index(p, part=0) else i - len(parts) if i >= _index(p, part=len(parts)) \
-            else None                           # (its state's parts after its rows, or where it is kept: tail)
-        if piece is not None:
-            a = bounds[piece - 1] if piece else p["pre"]
-            for key, t in p["host"].items():
-                if p["from"][key] <= a:         # (the copied layer's input for the rows past where it is kept: tail)
-                    frames.fill(t[a - p["from"][key]:bounds[piece] - p["from"][key]])
-            p["got"] += 1
-        else:
-            frames.fill(p["state"][slice(*parts[i - _index(p, part=0)])])
-            p["state_got"] += 1
-        if p["got"] == len(bounds) and p["state_got"] == len(parts):
+        assert p["got"] == i, f"piece {i} of {rid} came for its {p['got']}"
+        a, b = p["bounds"][i - 1] if i else p["pre"], p["bounds"][i]
+        for t in p["host"].values():
+            frames.fill(t[a - p["pre"]:b - p["pre"]])
+        p["got"] += 1
+        if p["got"] == len(p["bounds"]):
             del coming[rid]
 
 
@@ -432,63 +419,6 @@ def _rows(src: int) -> dict:
     return {"hidden_states": row, "residual": row}
 
 
-def _layout(src: int, dst: int, sent: str) -> dict:
-    """{key: (dtype, a row's shape)} of a prompt's rows on the link src -> dst (_rows); to the replica's rank of src's
-    layer also what makes that layer's K/V or state: its input ("in:"), its K/V ("kv:"), or nothing (a state)."""
-    out = _rows(src)
-    if partners(S.ranks, src)[0] == dst:
-        if sent == "kv":
-            out = out | {f"kv:{k}": v for k, v in P.leaves["rows"].items()}
-        elif not sent:
-            (before,) = sources(S.ranks, src, False)
-            out = out | {f"in:{k}": v for k, v in _rows(before).items()}
-    return out
-
-
-def _left() -> dict:
-    """What the copied layer leaves a prompt, on its rank or the replica's, as SGLang's pools hold it: K/V cells
-    ("kv"; rows: {key: (dtype, a cell's shape)}) or linear attention's state ("state"; its tensors, widest first);
-    bytes: a token's, or a slot's. None: neither as these."""
-    runner, out = S.scheduler.tp_worker.model_runner, None
-    if any(type(m).__name__ == "RadixLinearAttention" for m in S.layer.modules()):
-        cache = runner.req_to_token_pool.mamba2_layer_cache(S.copied)
-        tensors = sorted([*cache.conv, cache.temporal], key=lambda t: -t.element_size())
-        out = {"kind": "state", "tensors": tensors, "sizes": [t[0:1].numel() * t.element_size() for t in tensors]}
-        out["bytes"] = sum(out["sizes"])
-    else:
-        pool = runner.token_to_kv_pool
-        k, v = pool.get_key_buffer(S.copied), pool.get_value_buffer(S.copied)
-        if torch.is_tensor(k) and torch.is_tensor(v) and k.shape[0] == v.shape[0] > 1 \
-                and getattr(pool.get_kv_cache_quant_method(), "name", "unquantized") == "unquantized":
-            out = {"kind": "kv", "tensors": {"k": k, "v": v},
-                   "rows": {n: (t.dtype, tuple(t.shape[1:])) for n, t in (("k", k), ("v", v))}}
-            out["bytes"] = sum(t.element_size() * t[0:1].numel() for t in (k, v))
-    P.leaves = out or {"kind": None}
-    return P.leaves
-
-
-def _sent(n: int) -> str:
-    """How an n-token prompt's copied layer's K/V or state gets to the replica's rank, alike on both: "kv" or "state"
-    sent, where that is fewer bytes than that layer's input for its rows; "" made there from the input."""
-    if S.feeds is None and S.fed is None or PROMPT_STATE == "made":
-        return ""
-    leaves = P.leaves or _left()
-    if leaves["kind"] is None:
-        assert PROMPT_STATE != "sent", f"layer {S.copied} leaves neither plain K/V cells nor linear-attention state"
-        return ""
-    runner = S.scheduler.tp_worker.model_runner
-    row = torch.empty((), dtype=runner.dtype).element_size() * runner.model_config.hidden_size
-    row *= (1 if S.prompt_sum and S.planned else 2) * (OOB_ROW_CODED if P.codec is not None else 1)
-    smaller = leaves["bytes"] < (row if leaves["kind"] == "kv" else n * row)
-    return leaves["kind"] if smaller or PROMPT_STATE == "sent" else ""
-
-
-def _parts() -> list:
-    """The stretches of a linear-attention state that go as messages of their own (_state)."""
-    n = P.leaves["bytes"]
-    return [(a, min(a + OOB_STATE_PART, n)) for a in range(0, n, OOB_STATE_PART)]
-
-
 def _phys(runner, cells: torch.Tensor) -> torch.Tensor:
     """Virtual K/V cells as their ids in SGLang's pool of full attention, as its plan makes a forward's."""
     from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
@@ -498,35 +428,12 @@ def _phys(runner, cells: torch.Tensor) -> torch.Tensor:
 
 def _expect(rid: str, slot: int, cell: int, n: int, src: int, kept: tuple = (0, -1, 0, -1)) -> dict:
     """A prompt coming from src: its slot, cells, pieces' bounds (alike on every rank) and pinned rows the receiving
-    thread fills. A kept prompt whose state goes sent (tail) has it sent where it is kept, the rest made on the
-    replica's rank (_mode), so the state it is kept with is whole there too."""
-    me, (pre, x, _, y) = S.scheduler.pp_group.rank_in_group, kept
-    sent, bounds, k = _sent(n - pre), _bounds(n, pre, y), _pc_kept(n)
-    tail = sent == "state" and y >= 0 and k in bounds[:-1]
-    layout, parts = _layout(src, me, sent), _parts() if sent == "state" and src == S.fed else []
-    extra = {key: v for key, v in _layout(src, me, "").items() if key not in layout} if tail else {}
-    pinned = lambda m, dtype, shape: torch.empty(m, *shape, dtype=dtype, pin_memory=True)
-    return {"rid": rid, "slot": slot, "cell": cell, "n": n, "bounds": bounds, "at": 0, "got": 0, "sent": sent,
-            "parts": parts, "state_got": 0, "pre": pre, "x": x, "y": y, "kept": kept, "tail": tail, "stated": False,
-            "m": bounds.index(k) if tail else len(bounds) - 1, "nparts": len(_parts()) if tail else 0,
-            "state": torch.empty(P.leaves["bytes"], dtype=torch.uint8, pin_memory=True) if parts else None,
-            "host": {key: pinned(n - pre, *v) for key, v in layout.items()} |
-                    {key: pinned(n - k, *v) for key, v in extra.items()},
-            "from": {key: pre for key in layout} | {key: k for key in extra}}
-
-
-def _mode(p: dict) -> str:
-    """How the copied layer's K/V or state for a prompt's next piece gets to the replica's rank (_sent): made there
-    past where the prompt is kept (tail), its state sent at that point."""
-    return "" if p["tail"] and p["at"] > p["m"] else p["sent"]
-
-
-def _index(p: dict, piece: int = None, part: int = None) -> int:
-    """A message's place among a prompt's on the link from the copied layer's rank to the replica's: its pieces, then
-    its state's parts; where the state goes sent where the prompt is kept (tail), right after that piece."""
-    if part is not None:
-        return (p["m"] + 1 if p["tail"] else len(p["bounds"])) + part
-    return piece + p["nparts"] if p["tail"] and piece > p["m"] else piece
+    thread fills."""
+    pre, x, _, y = kept
+    return {"rid": rid, "slot": slot, "cell": cell, "n": n, "bounds": _bounds(n, pre, y), "at": 0, "got": 0,
+            "pre": pre, "x": x, "y": y, "kept": kept,
+            "host": {key: torch.empty(n - pre, *shape, dtype=dtype, pin_memory=True)
+                     for key, (dtype, shape) in _rows(src).items()}}
 
 
 def _bounds(n: int, pre: int, y: int) -> list:
@@ -1019,9 +926,7 @@ def _go(scheduler) -> None:
     while True:
         ps, ends, rows = [], [], 0
         for p in P.queue:
-            if p["at"] < p["got"] and P.owner.get(p["slot"]) in (None, p["rid"]) and (p["at"] or _pc_here(p)) \
-                    and (p["at"] <= p["m"] or p["state_got"] == len(p["parts"])) \
-                    and (not ps or _mode(p) == _mode(ps[0])):  # (the copied layer's, or its replica's, alike)
+            if p["at"] < p["got"] and P.owner.get(p["slot"]) in (None, p["rid"]) and (p["at"] or _pc_here(p)):
                 a = p["bounds"][p["at"] - 1] if p["at"] else p["pre"]
                 n = p["bounds"][p["at"]] - a
                 if ps and (len(ps) == OOB_BATCH or rows + n > OOB_BATCH_ROWS):
@@ -1042,7 +947,7 @@ def _go(scheduler) -> None:
 
 def _run_to(p: dict, upto: int) -> int:
     """Where a forward of a prompt's next pieces ends (a piece's index past them): those come, ending by row upto
-    (OOB_BATCH 1: its next alone) and no further than where it is kept, whose state is kept or sent as it ends."""
+    (OOB_BATCH 1: its next alone) and no further than where it is kept, whose state is kept as it ends."""
     bounds, e = p["bounds"], p["at"] + 1
     k = bounds.index(_pc_kept(p["n"])) if p["y"] >= 0 and _pc_kept(p["n"]) in bounds else -1
     stop = min(p["got"], k + 1) if k >= p["at"] else p["got"]
@@ -1053,31 +958,24 @@ def _run_to(p: dict, upto: int) -> int:
 
 def _pieces(scheduler, ps: list, ends: list) -> None:
     """Prompts' next pieces as one extend of SGLang's into their slots (each request's rows before its piece its
-    prefix), on the forward stream; each piece's rows go on at once after its header, with this layer's input to its
-    replica's rank, which makes the layer's K/V or state from it (_pieces_made)."""
+    prefix), on the forward stream; each piece's rows go on at once after its header."""
     from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
     from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-    from p2p import replica
     runner, group = scheduler.tp_worker.model_runner, scheduler.pp_group
     me, spans = group.rank_in_group, [((p["bounds"][p["at"] - 1] if p["at"] else p["pre"]), p["bounds"][e - 1])
                                       for p, e in zip(ps, ends)]
     count = sum(e - p["at"] for p, e in zip(ps, ends))      # pieces
     backends = list(getattr(runner.attn_backend, "attn_backend_list", None) or [runner.attn_backend])
-    kept = [x.forward_metadata for x in backends], S.received, S.taken, S.discard
+    kept = [x.forward_metadata for x in backends], S.received
     with torch.cuda.stream(scheduler.forward_stream):
-        P.forward, S.taken, S.discard, P.cu = True, {}, False, [0]
+        P.forward, P.cu = True, [0]
         for a, b in spans:
             P.cu.append(P.cu[-1] + b - a)
         try:
             # (pinned on the CPU, indices on the GPU: a pageable copy, or a GPU tensor indexed by a list, waits for
             # every pass queued: s120, 7 ms a piece's set-up under load)
-            given = {k: _joined([p["host"][k][a - p["from"][k]:b - p["from"][k]] for p, (a, b) in zip(ps, spans)],
-                                group.device) for k in ps[0]["host"] if ps[0]["from"][k] <= spans[0][0]}
-            inputs = {k[3:]: given.pop(k) for k in [k for k in given if k.startswith("in:")]}  # (made)
-            kv = {k[3:]: given.pop(k) for k in [k for k in given if k.startswith("kv:")]}
-            sent = _mode(ps[0])
-            if S.feeds is not None and not sent:            # this layer's input, for the replica's rank, as taken (the
-                inputs = {k: v.clone() for k, v in given.items()}    # forward may add into it in place)
+            given = {k: _joined([p["host"][k][a - p["pre"]:b - p["pre"]] for p, (a, b) in zip(ps, spans)],
+                                group.device) for k in ps[0]["host"]}
             fb = _fb(runner, ps, spans)
             fresh = [p["slot"] for p, (a, _) in zip(ps, spans) if a == 0]
             if fresh and P.mamba is not None:       # fresh slots, as SGLang clears new requests'
@@ -1087,58 +985,35 @@ def _pieces(scheduler, ps: list, ends: list) -> None:
             for p, (a, _) in zip(ps, spans):        # or from a kept prompt
                 if a == p["pre"] > 0:
                     _pc_start(runner, p)
-                if p["tail"] and S.fed is not None and a == _pc_kept(p["n"]):     # the copied layer's state, sent
-                    _stated(scheduler, p)           # where the prompt is kept: in, and kept (the rest made here)
-                    p["stated"] = True
-                    _pc_snap(runner, p)
             prepare = getattr(runner.model, "prepare_for_forward", None)
             if prepare is not None:
                 prepare(fb)
             runner.attn_backend.init_forward_metadata(fb)
             S.received = given["hidden_states"] if group.is_first_rank else None
-            if S.feeds is not None:                          # as the replica's rank makes them (made)
-                replica.SEGMENTS = P.cu
-            try:
-                with forward_context(ForwardContext(attn_backend=runner.attn_backend), forward_batch=fb):
-                    out = S.model_forward(input_ids=fb.input_ids, positions=fb.positions, forward_batch=fb,
-                                          pp_proxy_tensors=None if group.is_first_rank else PPProxyTensors(given))
-            finally:
-                replica.SEGMENTS = None
+            with forward_context(ForwardContext(attn_backend=runner.attn_backend), forward_batch=fb):
+                out = S.model_forward(input_ids=fb.input_ids, positions=fb.positions, forward_batch=fb,
+                                      pp_proxy_tensors=None if group.is_first_rank else PPProxyTensors(given))
             rows = out.tensors
             if S.prompt_sum and S.planned and "residual" in rows:     # as route._one_tensor sends a prompt on
                 rows = {"hidden_states": rows["hidden_states"] + rows["residual"],
                         **{k: v for k, v in rows.items() if k not in ("hidden_states", "residual")}}
             got = {k: (v.dtype, tuple(v.shape[1:])) for k, v in rows.items()}
             assert got == _rows(me), f"a prompt's rows from rank {me}: {got}, not {_rows(me)} as announced"
-            going = rows | {f"in:{k}": v for k, v in inputs.items()}
-            if S.feeds is not None and sent == "kv":         # this layer's K/V for them, for the replica's rank
-                at = _phys(runner, fb.out_cache_loc)
-                going |= {f"kv:{k}": t[at] for k, t in P.leaves["tensors"].items()}
             for p, (a, _), at, e in zip(ps, spans, P.cu, ends):
                 while p["at"] < e:                          # piece by piece, each after its header
                     lo, hi = p["bounds"][p["at"] - 1] if p["at"] else p["pre"], p["bounds"][p["at"]]
                     for d in targets(S.ranks, me, False):
-                        i = _index(p, piece=p["at"]) if d == S.feeds else p["at"]
-                        _send(p["rid"], p["n"] - lo, p["n"] - p["pre"],
-                              [going[k][at + lo - a:at + hi - a] for k in _layout(me, d, sent)], d,
-                              P.groups[me, d, "rows"], _header(p["rid"], p["slot"], p["cell"], p["n"], i, p["kept"]))
-                    if p["tail"] and S.feeds is not None and p["at"] == p["m"]:    # its state where it is kept
-                        _state(scheduler, p)
+                        _send(p["rid"], p["n"] - lo, p["n"] - p["pre"], [rows[k][at + lo - a:at + hi - a] for k in _rows(me)],
+                              d, P.groups[me, d, "rows"],
+                              _header(p["rid"], p["slot"], p["cell"], p["n"], p["at"], p["kept"]))
                     p["at"] += 1
-            if S.fed is not None and not sent:              # after its rows have gone on
-                _pieces_made(runner, fb, inputs)
-                P.pieces["oob_made"] += count
-            elif kv:
-                at = _phys(runner, fb.out_cache_loc)
-                for k, t in P.leaves["tensors"].items():
-                    t[at] = kv[k].to(t.dtype)
             for p, (_, b) in zip(ps, spans):
-                if p["y"] >= 0 and b == _pc_kept(p["n"]) and not (p["tail"] and S.fed is not None):
+                if p["y"] >= 0 and b == _pc_kept(p["n"]):
                     _pc_snap(runner, p)
         finally:
             for x, m in zip(backends, kept[0]):
                 x.forward_metadata = m
-            S.received, S.taken, S.discard, P.forward = kept[1], kept[2], kept[3], False
+            S.received, P.forward = kept[1], False
     P.pieces["oob_runs"] += count
     P.pieces["oob_batches"] += 1
 
@@ -1234,40 +1109,11 @@ def _fb(runner, ps: list, spans: list):
 
 
 def _done(scheduler, p: dict) -> None:
-    """A prompt run here (on the copied layer's rank, its state sent now if so): it waits for its request to go in."""
+    """A prompt run here: it waits for its request to go in."""
     with torch.cuda.stream(scheduler.forward_stream):
-        if S.feeds is not None and p["sent"] == "state" and not p["tail"]:
-            _state(scheduler, p)
         p["done"] = torch.cuda.current_stream().record_event()
     p.pop("host")                           # (its copies to the GPU, queued, keep it as long as they need it)
     P.prompts[p["rid"]] = p
-
-
-def _state(scheduler, p: dict) -> None:
-    """The copied layer's rank, a prompt done: the linear-attention state it leaves in its slot to the replica's rank,
-    in parts, so other prompts' pieces go between them (_sender: behind shorter ones)."""
-    pool, group, x = scheduler.tp_worker.model_runner.req_to_token_pool, scheduler.pp_group, P.leaves
-    at = pool.translate_mamba_indices(P.mamba[p["slot"]:p["slot"] + 1])
-    state = torch.cat([t[at].reshape(-1).view(torch.uint8) for t in x["tensors"]])
-    row = scheduler.tp_worker.model_runner.model_config.hidden_size * state.element_size() * 2      # (its rows' bytes)
-    for j, (a, b) in enumerate(_parts()):
-        _send(p["rid"], (x["bytes"] - a) // row + 1, p["n"] - p["pre"], [state[a:b]], S.feeds,
-              P.groups[group.rank_in_group, S.feeds, "rows"],
-              _header(p["rid"], p["slot"], p["cell"], p["n"], _index(p, part=j), p["kept"]))
-
-
-def _stated(scheduler, p: dict) -> None:
-    """The replica's rank, before a request's memory takes over its prompt's slot (_move): the copied layer's state for
-    it, sent by that layer's rank (_state), into the slot once in (mostly long in, a ring trip after its last piece)."""
-    while p["state_got"] < len(p["parts"]):
-        time.sleep(0.0005)
-    pool, x = scheduler.tp_worker.model_runner.req_to_token_pool, P.leaves
-    at, a = pool.translate_mamba_indices(P.mamba[p["slot"]:p["slot"] + 1]), 0
-    src = p["state"].to(P.mamba.device, non_blocking=True)
-    for t, n in zip(x["tensors"], x["sizes"]):
-        t[at] = src[a:a + n].view(t.dtype).view(1, *t.shape[1:])
-        a += n
-    P.pieces["oob_stated"] += 1
 
 
 # A request let in straight into decode: its prefill is no pass.
@@ -1428,78 +1274,11 @@ def _move(scheduler, p: dict, cells: torch.Tensor, row: torch.Tensor, pre: int, 
             at = p["cell"] + pre - p["pre"]
             runner.token_to_kv_pool.move_kv_cache(_phys(runner, cells), _phys(runner, P.cells[at:at + n]))
         if pre + n == p["n"]:
-            if p["parts"] and not p["stated"]:
-                _stated(scheduler, p)
             if P.mamba is not None:
                 mine = pool.get_mamba_indices(row).to(torch.int64)
                 pool.mamba_pool.copy_from(pool.translate_mamba_indices(P.mamba[p["slot"]:p["slot"] + 1]),
                                           pool.translate_mamba_indices(mine))
             _drop(p["rid"])
-
-
-# The replica's rank on prompts' pieces: the copied layer's K/V or state made from that layer's input.
-
-class _Made(Exception):
-    """The replica's rank has made the copied layer's writes for prompts' pieces (made): no more of it runs."""
-
-
-def _pieces_made(runner, fb, inputs: dict) -> None:
-    """The replica's rank, on prompts' pieces it has run: the copied layer's K/V or state for them, made as that layer's
-    rank made them, from the input it took there: this stage runs again, from that layer, as far as its first write."""
-    from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-    from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
-    from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-    from p2p import replica
-    assert inputs, "a prompt's piece came to the replica's rank without the copied layer's input"
-    P.twin, replica.SEGMENTS = True, P.cu   # each request's rows apart, as there (replica._apart)
-    try:
-        with forward_context(ForwardContext(attn_backend=runner.attn_backend), forward_batch=fb):
-            S.model_forward(input_ids=fb.input_ids, positions=fb.positions, forward_batch=fb,
-                            pp_proxy_tensors=PPProxyTensors(inputs))
-        raise AssertionError("a prompt's piece ran past the copied layer on the replica's rank")
-    except _Made:
-        pass
-    finally:
-        P.twin, replica.SEGMENTS = False, None
-        residual_batch.clear(fb)
-
-
-def made(me, named: dict) -> None:
-    """The replica's rank, on prompts' pieces from the copied layer's input (route._member): that layer's first write as
-    its rank makes it, by the twin on that input (the blocks found as there: probed), into the copy's K/V or state."""
-    from p2p import replica
-    if not S.staged:
-        raise NotImplementedError(f"layer {S.copied}: no column-parallel projection beside its attention module, so "
-                                  "the replica's rank can't make its K/V or linear-attention state (PROMPT_STATE sent)")
-    fb = named["forward_batch"]
-    if probed(me, named):
-        S.twin = None
-    if S.twin is None:
-        S.twin, S.twin_bytes = replica.twin(me, S.staged, S.found[0])
-    d = replica.first_write(lambda: type(me).forward(S.twin, **named), S.twin, fb)
-    if d["kind"] == "kv":
-        route._apply(S.scheduler, d, ())
-    else:                                   # the copy's own call, on the copied layer's inputs
-        m = next(x for x in me.modules() if type(x).__name__ == "RadixLinearAttention")
-        type(m).forward(m, fb, *(d[f"arg{i}"] for i in range(d["args"])), **{k: d[f"kw:{k}"] for k in d["keys"]})
-    raise _Made()
-
-
-def probed(me, named: dict) -> bool:
-    """The copied layer (its rank) or its copy (the replica's) on a prompt's piece, the first run outside SGLang's loop:
-    whether the blocks its first write comes from grew, found as on a pass (replica.probed); its input left as is."""
-    from p2p import replica
-    from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-    if "extend" in S.found[1]:
-        return False
-    fb = named["forward_batch"]
-    kept = fb.residual_stream
-    out, residual = residual_batch.stream_of(fb).export(named["hidden_states"])
-    h = out if residual is None else out + residual
-    try:
-        return replica.probed(S.found, me, lambda: replica._run(me, h, named), fb)
-    finally:
-        fb.residual_stream = kept
 
 
 # Prompts kept for later ones that begin with them (P2P_PP_PREFIX), as a chat's next turn begins with its last. As a
@@ -1534,7 +1313,7 @@ def _pc_start(runner, p: dict) -> None:
 
 def _pc_snap(runner, p: dict) -> None:
     """A prompt kept, its piece ending where it is kept to just run: its slot's linear-attention state as the kept
-    prompt's (on the forward stream); on the replica's rank the copied layer's is in it only if made there."""
+    prompt's (on the forward stream)."""
     if P.mamba is not None:
         pool = runner.req_to_token_pool
         pool.mamba_pool.copy_from(pool.translate_mamba_indices(P.mamba[p["slot"]:p["slot"] + 1]),
@@ -1694,5 +1473,5 @@ def _released(original, cache, req, *args, **kwargs):
 
 
 def kept() -> list:
-    """The head's kept prompts, for route.p2p_held: [tokens, holders, ready, old, last used] each."""
+    """The head's kept prompts, for diag.p2p_held: [tokens, holders, ready, old, last used] each."""
     return [[e["n"], e["pins"], e["ready"], e["old"], e["used"]] for e in P.pc.values()]

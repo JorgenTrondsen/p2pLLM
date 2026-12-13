@@ -5,6 +5,7 @@ import contextlib
 import json
 import multiprocessing as mp
 import os
+import queue
 import tempfile
 
 SETTINGS = dict(disable_cuda_graph=True,       # our hooks need eager execution
@@ -40,12 +41,6 @@ class Model:
         return self.engine.generate(input_ids=[r["prompt"] for r in items], sampling_params=params,
                                     rid=[str(r["id"]) for r in items])
 
-    def calibrate(self, windows: list, path: str) -> None:
-        """Collect Wanda's calibration sums over token windows -> path."""
-        self.rpc("p2p_calibrate")
-        self.generate(windows, 1)
-        self.rpc("p2p_calibrate", path=path)
-
     def record_reference(self, items: list, path: str) -> None:
         """The exact model's final hidden states on the items' solutions -> path."""
         self.rpc("p2p_plan")
@@ -54,16 +49,16 @@ class Model:
         self.rpc("p2p_record", on=False)
         self.rpc("p2p_save_reference", path=path)
 
-    def measure(self, items: list, plan: "dict | None") -> dict:
-        """{"kl", "top1", "tokens"} of a plan against the reference. The exact model (None) runs in other batches than the
-        reference did: its KL is the floor, the numerical noise that every plan's KL holds too (rerun in the same batches
-        it would be exactly 0)."""
+    def measure(self, items: list, plan: "dict | None", tokens: str = "") -> dict:
+        """{"kl", "top1", "tokens"} of a plan against the reference, and each token's to tokens if given
+        (plugin.p2p_result). The exact model (None) runs in other batches than the reference did: its KL is the floor, the
+        numerical noise that every plan's KL holds too (rerun in the same batches it would be exactly 0)."""
         self.rpc("p2p_plan", plan=plan)
         for part in [items] if plan else [items[::2], items[1::2]]:
             self.force(part)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "result.json")
-            self.rpc("p2p_result", path=path)
+            self.rpc("p2p_result", path=path, tokens=tokens)
             return json.load(open(path))
 
     def close(self) -> None:
@@ -101,19 +96,46 @@ def open_model(a):
     return contextlib.closing(Model(a.model, tp=a.tp, batch=a.batch, mem_fraction_static=a.mem_fraction, **extra))
 
 
-def _on_gpus(gpus: list, fn, job: tuple) -> None:
+def _work(gpus: list, a, fn, k: int, jobs, done) -> None:
+    """Worker k on its GPUs: one model for all its jobs, fn(a, model, k, *job) each, till sent None."""
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
-    fn(*job)
+    with open_model(a) as m:
+        for job in iter(jobs.get, None):
+            fn(a, m, k, *job)
+            done.put(k)
 
 
-def parallel(a, fn, jobs: list) -> None:
-    """Run fn(*job) in one process per a.tp GPUs of a.gpus: jobs[k] owns the k-th set."""
-    assert len(jobs) * a.tp <= len(a.gpus), f"{len(jobs)} workers of {a.tp} GPUs on {a.gpus}"
-    ctx = mp.get_context("spawn")
-    procs = [ctx.Process(target=_on_gpus, args=(a.gpus[k * a.tp: (k + 1) * a.tp], fn, job)) for k, job in enumerate(jobs)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join()
-    if any(p.exitcode for p in procs):
-        raise SystemExit(f"{fn.__name__}: a worker failed")
+class Workers:
+    """Up to n workers of a.tp GPUs each, of a.gpus, each with a model of its own from the first round until closed:
+    worker k runs fn(a, model, k, *jobs[k]) for each round's jobs. A scan starts its models once (about a minute
+    each), not once a step saved."""
+
+    def __init__(self, a, fn, n: int):
+        self.a, self.fn, self.n, self.procs = a, fn, min(n, len(a.gpus) // a.tp), []
+
+    def run(self, jobs: list) -> None:
+        a = self.a
+        assert len(jobs) <= self.n, f"{len(jobs)} jobs for {self.n} workers of {a.tp} GPUs on {a.gpus}"
+        if not self.procs:
+            ctx = mp.get_context("spawn")
+            self.queues, self.done = [ctx.Queue() for _ in range(self.n)], ctx.Queue()
+            self.procs = [ctx.Process(target=_work, args=(a.gpus[k * a.tp: (k + 1) * a.tp], a, self.fn, k,
+                                                          self.queues[k], self.done)) for k in range(self.n)]
+            for p in self.procs:
+                p.start()
+        for q, job in zip(self.queues, jobs):
+            q.put(job)
+        for _ in jobs:
+            while True:
+                try:
+                    self.done.get(timeout=10)
+                    break
+                except queue.Empty:
+                    if any(p.exitcode is not None for p in self.procs):
+                        raise SystemExit(f"{self.fn.__name__}: a worker failed")
+
+    def close(self) -> None:
+        for q in self.queues if self.procs else []:
+            q.put(None)
+        for p in self.procs:
+            p.join()

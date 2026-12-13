@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "p2p"
 version = "0.1.0"
-description = "Find which layers of a model to run in parallel, and how to shrink their replicas, given steps and replica size."
+description = "Find which layers of a model to run in parallel, and deploy a plan with one step per node."
 requires-python = ">=3.11"
 dependencies = ["sglang==0.5.23"]
 

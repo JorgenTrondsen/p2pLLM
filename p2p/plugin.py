@@ -1,12 +1,14 @@
 """SGLang hooks and RPC methods, loaded in every scheduler process through the `sglang.srt.plugins` entry point.
 
-Requests with custom_params {"force": [token ids]} are teacher forced. While a reference is being recorded their final
-hidden states are kept; otherwise each decode step scores KL(reference || model) against them. Under SGLang's NGRAM
-speculative decoding (p2p scan/kl --draft-k), forced requests draft their own solution instead, and every verify pass
-is scored and kept whole, so replicas run on their own state inside each pass, as they would with a real drafter.
+A plan's groups run in parallel inside SGLang's forward (install_groups). Requests with custom_params {"force": [token
+ids]} are teacher forced. While a reference is being recorded their final hidden states are kept; otherwise each decode
+step scores KL(reference || model) against them. Under SGLang's NGRAM speculative decoding (p2p scan/kl --draft-k),
+forced requests draft their own solution instead, and every verify pass is scored and kept whole, as with a real drafter.
 """
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import os
 import sys
@@ -19,14 +21,91 @@ import torch.nn.functional as F
 class _State:
     scheduler = None
     logits_call = None         # the last LogitsProcessor call: (original, self, input_ids, hidden states, lm head, batch)
-    calibration = None
-    sums = {}
     reference = {}             # {rid: [final hidden state per solution token after the first]}
     recording = False
-    kl = agree = tokens = 0
+    scored = []                # per scored batch: (request ids, reference indices, [rows, 4]: KL, the exact model's
+                               # top probability, its top token, the plan's top token)
 
 
 S = _State()
+
+
+# A plan's groups, on decode steps and speculative decoding's verify passes; prefill stays exact. Every member of a
+# group (a layer, or a block of layers run in sequence) reads the group's input h, as the residual stream the layers
+# pass on (step_input), and the next step reads h' = b_0(h) + sum_{k>0} (b_k(h) - h), added in float32, each difference
+# rounded to the model's dtype first, as a node sends it to the next step's (p2p.route).
+
+def by_name(layer, args: tuple, kw: dict) -> dict:
+    """A layer call's arguments by name, since families pass them differently."""
+    named = dict(inspect.signature(type(layer).forward).bind(layer, *args, **kw).arguments)
+    named.pop("self")
+    return {**named, **named.pop("kwargs", {})}
+
+
+def run(module, x, named: dict):
+    """module as a plain function of x: starts mid-stack and completes its output's TP sum and residual."""
+    from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+    x = x.clone()                          # the stream may update its residual in place
+    fb = named["forward_batch"]
+    residual_batch.set_written(x, fb)
+    out = type(module).forward(module, **{**named, "hidden_states": x})
+    out, residual = residual_batch.stream_of(fb).export(out)
+    return out if residual is None else out + residual
+
+
+def run_block(block: list, h, named: dict):
+    """A block's layers run in sequence on h."""
+    for layer in block:
+        h = run(layer, h, named)
+    return h
+
+
+def step_input(layer, h, fb, entry: bool = False):
+    """A step's input at its first layer as the residual stream that layers pass on: the output and residual summed;
+    at the layer stack's entry (its stream not started, or entry: h is the embedding) the stream the stack starts from
+    h, as SGLang's read of the layer's first stage makes it (init_residual: hyper-connections widen h into their
+    streams, a plain residual keeps it)."""
+    from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+    from sglang.srt.layers.layer_boundary.stage import StageBoundary
+    stream = residual_batch.stream_of(fb)
+    entry = entry or (stream.residual is None and stream.pending is None)
+    out, residual = stream.export(h)
+    h = out if residual is None else out + residual
+    if not entry:
+        return h
+    stage = next(v for v in vars(layer).values() if isinstance(v, StageBoundary))
+    return stage.declaration.read.init_residual(h)
+
+
+def _member(group: list, layer, *args, **kw):
+    """One of a group's layers called: the group's first layer computes the step; the others pass it on."""
+    from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+    named = by_name(layer, args, kw)
+    fb, h = named["forward_batch"], named["hidden_states"]
+    if not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
+        return type(layer).forward(layer, **named)
+    if layer is not group[0][0]:
+        return h
+    h = step_input(layer, h, fb)
+    total = run_block(group[0], h, named).float()
+    for block in group[1:]:
+        total += (run_block(block, h, named).float() - h.float()).to(h.dtype)
+    return residual_batch.set_written(total.to(h.dtype), fb)
+
+
+def install_groups(layers, groups: list) -> None:
+    """Run each group's members in parallel, replacing any groups installed before: a member is a layer, or a list of
+    consecutive layers run in sequence."""
+    remove_groups(layers)
+    for group in groups:
+        members = [[layers[i] for i in (m if isinstance(m, list) else [m])] for m in group]
+        for layer in (x for block in members for x in block):
+            layer.forward = functools.partial(_member, members, layer)
+
+
+def remove_groups(layers) -> None:
+    for layer in layers:
+        layer.__dict__.pop("forward", None)
 
 
 def _forced(reqs) -> list:
@@ -83,7 +162,7 @@ def _verify(logits, hidden) -> None:
 
 def _score(rows: list, logits) -> None:
     """rows: (row of the batch, request id, index into its reference) per scored token. While recording, keep the final
-    hidden states; otherwise add up KL(reference || model)."""
+    hidden states; otherwise keep each one's KL(reference || model) and top tokens."""
     logits_fn, proc, input_ids, hidden, lm_head, metadata = S.logits_call
     at = [row for row, _, _ in rows]
     if S.recording:
@@ -94,9 +173,9 @@ def _score(rows: list, logits) -> None:
     ref = hidden.clone()
     ref[at] = torch.stack([S.reference[rid][i] for _, rid, i in rows]).to(hidden)
     lp = F.log_softmax(logits_fn(proc, input_ids, ref, lm_head, metadata).next_token_logits[at].float(), -1)
-    S.kl += (lp.exp() * (lp - lq)).sum().item()
-    S.agree += (lp.argmax(-1) == lq.argmax(-1)).sum().item()
-    S.tokens += len(rows)
+    top = lp.max(-1)
+    S.scored.append(([rid for _, rid, _ in rows], [i for _, _, i in rows], torch.stack(
+        [(lp.exp() * (lp - lq)).sum(-1), top.values.exp(), top.indices.float(), lq.argmax(-1).float()], 1).cpu()))
 
 
 def _without_pp(original, worker, batch, *args, pp_proxy_tensors=None, **kwargs):
@@ -125,70 +204,25 @@ def _save(obj, path: str) -> None:
 def p2p_start(self) -> None:
     from p2p import route
     S.scheduler = self
-    if route.S.ranks is not None:            # spread ranks hold layers they must not run exact, with or without a plan
-        route.install_plan(self, _layers(self), None, {})
+    if route.S.ranks is not None:
+        route.install_plan(self, _layers(self), None)
 
 
 def p2p_shapes(self, path: str) -> None:
-    """{layer: {"type", "proj": {name: [rows, cols]}}} -> path."""
-    from p2p import family
-    out = {str(i): {"type": type(layer).__name__, "proj": {n: p.shape for n, p in family.projections(layer).items()}}
-           for i, layer in enumerate(_layers(self))}
+    """{layer: {"type"}} -> path."""
     if _on_rank0(self):
-        json.dump(out, open(path, "w"))
-
-
-def p2p_state(self, path: str) -> None:
-    """{copied layer: the share of its projections' weights that its replica's node holds exact too, the blocks its K/V
-    or linear-attention state come from (p2p.replica.needed)} -> path, for the layers copied on the passes run since
-    the plan was installed."""
-    from p2p import family, replica
-    out = {}
-    for i, layer in enumerate(_layers(self)):
-        found = replica._FOUND.get(id(layer))
-        if not found or not found[1]:
-            continue
-        blocks = replica.inputs(layer)
-        held = sum((e - s) * layer.get_submodule(at).weight.shape[-1]
-                   for at, which in found[0].items() for j, (s, e) in enumerate(blocks[at]) if j in which)
-        tensors = {(p.path, p.param) for p in family.projections(layer).values()}
-        out[str(i)] = held / sum(getattr(layer.get_submodule(m), param).numel() for m, param in tensors)
-    if _on_rank0(self):
-        json.dump(out, open(path, "w"))
-
-
-def p2p_calibrate(self, path: str = "") -> None:
-    """Start collecting calibration sums, or stop and save them to path (and use them)."""
-    from p2p import wanda
-    assert self.pp_group.world_size == 1, "calibrate on one pipeline stage: each holds only some layers"
-    if not path:
-        S.calibration = wanda.Calibration(_layers(self))
-        return
-    S.sums = S.calibration.finish(_layers(self))
-    S.calibration = None
-    if _on_rank0(self):
-        _save(S.sums, path)
-
-
-def p2p_load_calibration(self, path: str) -> None:
-    S.sums = torch.load(path)
-
-
-def p2p_prepare(self, plan: dict, layers: list, out: str) -> None:
-    """Write these layers' replicas under plan, pruned from the weights this engine loaded (p2p.prepare)."""
-    from p2p import prepare
-    prepare.write(_layers(self), plan, S.sums, layers, out)
+        json.dump({str(i): {"type": type(layer).__name__} for i, layer in enumerate(_layers(self))}, open(path, "w"))
 
 
 def p2p_plan(self, plan: "dict | None" = None) -> None:
-    """Install a plan, or the exact model without one."""
-    from p2p import replica, route
-    replica.remove(_layers(self))
+    """Install a plan, {"groups": [[members run in parallel: layers, or blocks of layers]]}, or the exact model."""
+    from p2p import route
+    remove_groups(_layers(self))
     torch.cuda.empty_cache()
     if route.S.ranks is not None:
-        route.install_plan(self, _layers(self), plan, S.sums)
+        route.install_plan(self, _layers(self), plan)
     elif plan:
-        replica.install(_layers(self), plan, S.sums)
+        install_groups(_layers(self), plan["groups"])
 
 
 def p2p_record(self, on: bool) -> None:
@@ -205,11 +239,18 @@ def p2p_load_reference(self, path: str) -> None:
     S.reference = {k: list(v) for k, v in torch.load(path).items()}
 
 
-def p2p_result(self, path: str) -> None:
-    """Write {"kl", "top1", "tokens"} since the last call to path."""
+def p2p_result(self, path: str, tokens: str = "") -> None:
+    """Write {"kl", "top1", "tokens"} since the last call to path, and to tokens (if given) each scored token's:
+    {"rid", "index" (into its reference), "kl", "p" (the exact model's top probability), "exact", "plan" (top tokens)}."""
+    t = torch.cat([x[2] for x in S.scored]) if S.scored else torch.zeros(0, 4)
     if _on_rank0(self):
-        json.dump({"kl": S.kl / max(S.tokens, 1), "top1": S.agree / max(S.tokens, 1), "tokens": S.tokens}, open(path, "w"))
-    S.kl = S.agree = S.tokens = 0
+        n = max(len(t), 1)
+        json.dump({"kl": t[:, 0].double().sum().item() / n, "top1": (t[:, 2] == t[:, 3]).sum().item() / n,
+                   "tokens": len(t)}, open(path, "w"))
+        if tokens:
+            _save({"rid": [r for x in S.scored for r in x[0]], "index": [i for x in S.scored for i in x[1]],
+                   "kl": t[:, 0], "p": t[:, 1], "exact": t[:, 2].long(), "plan": t[:, 3].long()}, tokens)
+    S.scored = []
 
 
 def install() -> None:
@@ -224,11 +265,9 @@ def install() -> None:
     HookRegistry.register("sglang.srt.speculative.frozen_kv_mtp_worker_v2.FrozenKVMTPWorkerV2.forward_batch_generation",
                           _without_pp, HookType.AROUND)
     HookRegistry.register("sglang.srt.speculative.ngram_worker.NGRAMWorker._prepare_draft_tokens", _drafts, HookType.AROUND)
-    for fn in (p2p_start, p2p_shapes, p2p_state, p2p_calibrate, p2p_load_calibration, p2p_prepare, p2p_plan, p2p_record,
-               p2p_save_reference, p2p_load_reference, p2p_result):
+    for fn in (p2p_start, p2p_shapes, p2p_plan, p2p_record, p2p_save_reference, p2p_load_reference, p2p_result):
         setattr(Scheduler, fn.__name__, fn)
-    from p2p import pp, prepare, route, stream
+    from p2p import pp, route, stream
     Scheduler.p2p_stream_check = stream.p2p_stream_check
     pp.install()
     route.install()
-    prepare.install()

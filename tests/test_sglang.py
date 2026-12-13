@@ -1,28 +1,24 @@
-"""Replica wiring on a real SGLang engine, on tiny checkpoints with large random weights (dummy weights are so small that
-a layer hardly changes its input, and any wiring would pass). On two GPUs, with a tokenizer in P2P_TEST_TOKENIZER:
+"""Plans on a real SGLang engine, on tiny checkpoints with large random weights (dummy weights are so small that a layer
+hardly changes its input, and any wiring would pass). On two GPUs, with a tokenizer in P2P_TEST_TOKENIZER:
 
     CUDA_VISIBLE_DEVICES=0,1 pytest tests/test_sglang.py
 """
 import itertools
 import os
 import random
-import shutil
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 import torch.nn as nn
 
-from p2p import replica
+from p2p import plugin
 from p2p.engine import Model
 
 ROOT = ".cache/tiny"
 TOKENIZER = os.environ.get("P2P_TEST_TOKENIZER", "Qwen/Qwen3.5-2B")
-ROUTED = ("egate", "eup", "edown")
-NAMES = ("q", "k", "v", "z", "o", "out", "gate", "up", "down") + ROUTED
 TOL = 0.005                  # rounding in float16, 8x finer than bf16's (FlashInfer has no float32): a wiring fault shows
-PAIRS = [[[0, 1]], [[2, 3]], [[3, 4]], [[0, 1], [2, 3], [4, 5], [6, 7]]]      # linear and attention copies, then together
+PAIRS = [[[0, 1]], [[2, 3]], [[3, 4]], [[0, 1], [2, 3], [4, 5], [6, 7]]]      # linear and attention members, then all
 SEEN = {}                    # hidden states per (kind, tp), to compare TP sizes
 tags = itertools.count()
 
@@ -63,10 +59,6 @@ def _checkpoint(kind: str, layers: int = 8) -> str:
     return path
 
 
-def _plan(groups: list, keep: int = 100) -> dict:
-    return {"groups": groups, "keep": {str(g[-2]): {n: keep for n in NAMES} for g in groups}}
-
-
 def _hidden(e, plan: "dict | None") -> dict:
     """The final hidden states per token under a plan."""
     tag, path = f"t{next(tags)}", f"{e.tmp}/hidden.pt"
@@ -92,12 +84,8 @@ def e(request, tmp_path_factory):
     items = [{"id": i, "prompt": [token() for _ in range(8 + 5 * i)], "sol": [token() for _ in range(16 + 3 * i)]} for i in range(4)]
     m = Model(_checkpoint(kind), tp=tp, batch=4, max_total_tokens=8192, skip_server_warmup=True, dtype="float16")
     tmp = str(tmp_path_factory.mktemp(f"{kind}_{tp}"))
-    m.calibrate([[token() for _ in range(64)] for _ in range(8)], f"{tmp}/calib.pt")
-    m.rpc("p2p_load_calibration", path=f"{tmp}/calib.pt")
-    # A group's sum is not the layers in sequence to the last bit: each part is rounded to the model's dtype, as a node
-    # sends it (replica.py). These random models amplify that (runs/review/tiny_err.py: up to 0.3% on Qwen3 and Qwen3.5,
-    # 0.5% on the MoE, which sums more terms, 1.2% on Gemma's first pair), while a fault is another order: a copy pruned
-    # to 5% is 100% off. On real weights it costs nothing (Gemma 4 31B's plan: KL .01880 against .01881 unrounded).
+    # Rounding differs between TP sizes, and these random models amplify it (up to 0.3% on Qwen3 and Qwen3.5, 0.5% on
+    # the MoE, which sums more terms, 1.2% on Gemma), while a wiring fault is another order.
     env = SimpleNamespace(m=m, kind=kind, tp=tp, items=items, tmp=tmp, tol={"qwen3_5_moe": 2 * TOL, "gemma4": 4 * TOL}.get(kind, TOL))
     env.exact = _hidden(env, None)
     yield env
@@ -119,74 +107,36 @@ def test_no_groups_matches_stock(e):
     prompts = [r["prompt"] for r in e.items]
     e.m.rpc("p2p_plan")
     stock = e.m.generate(prompts, 12)
-    e.m.rpc("p2p_plan", plan={"groups": [], "keep": {}})
+    e.m.rpc("p2p_plan", plan={"groups": []})
     assert [o["output_ids"] for o in e.m.generate(prompts, 12)] == [o["output_ids"] for o in stock]
 
 
-@pytest.mark.parametrize("groups", PAIRS, ids=str)
-def test_full_copy_matches_sequential(e, groups):
-    """h' = l0(h) + l1(copy(h)) - copy(h) = l1(l0(h)) up to rounding (e.tol), which needs the plain runs, state restore
-    and K/V overwrite all right."""
-    assert _err(_hidden(e, _plan(groups)), e.exact) < e.tol
+BLOCKS = [[[[0, 1], [2, 3]]], [[[2, 3], [4, 5], [6, 7]]]]     # 2-layer blocks run in parallel
 
 
-def test_pruned_copy_differs(e):
-    """Without this, the test above could be passing because these models don't react to anything."""
-    assert _err(_hidden(e, _plan(PAIRS[3], keep=5)), e.exact) > 10 * TOL
+@pytest.mark.parametrize("groups", PAIRS + [[[0, 1, 2], [4, 5, 6]]] + BLOCKS, ids=str)
+def test_a_plan_changes_the_model_and_goes_again(e, groups):
+    """Its layers in parallel change what the model computes; installing no plan gives the exact model back."""
+    assert _err(_hidden(e, {"groups": groups}), e.exact) > 10 * TOL
+    assert _err(_hidden(e, None), e.exact) < TOL
 
 
-def test_pruned_copy_is_the_same_at_any_tp(e):
-    """Wanda's per-row choice must not depend on how weights are split across ranks. They share one calibration: rounding
-    makes each TP size's sums differ by about 0.1%, which flips borderline weights and has nothing to do with the split."""
+@pytest.mark.parametrize("block", [[0, 1], [2, 3], [3, 4]], ids=str)
+def test_a_lone_block_is_its_layers_in_sequence(e, block):
+    """A group of one block runs its layers one after the other, as the exact model does, up to rounding: each layer's
+    output and residual are added in the model's dtype before the next reads them."""
+    assert _err(_hidden(e, {"groups": [[block]]}), e.exact) < e.tol
+
+
+def test_a_plan_is_the_same_at_any_tp(e):
+    """Each member's output summed over TP ranks before the group's sum: a fault in that shows between TP sizes."""
     if e.kind == "gemma4":
-        pytest.skip("its exact model already differs 8% between TP sizes here: large random weights amplify rounding. Real weights agree")
-    shared = f"{os.path.dirname(e.tmp)}/{e.kind}_calib.pt"
-    if not os.path.exists(shared):
-        shutil.copy(f"{e.tmp}/calib.pt", shared)
-    e.m.rpc("p2p_load_calibration", path=shared)
-    SEEN[e.kind, e.tp] = _hidden(e, _plan(PAIRS[3], keep=33))
+        pytest.skip("its exact model already differs 8% between TP sizes here: large random weights amplify rounding")
+    SEEN[e.kind, e.tp] = _hidden(e, {"groups": PAIRS[3]})
     other = SEEN.get((e.kind, 3 - e.tp))
     if other is None:
         pytest.skip("the other TP size hasn't run yet")
     assert _err(SEEN[e.kind, e.tp], other) < 2 * e.tol
-
-
-def test_pruned_experts_differ(e):
-    """The copy's kernel must read the copy's experts, not the real layer's."""
-    if e.kind != "qwen3_5_moe":
-        pytest.skip("no routed experts")
-    keep = {**dict.fromkeys(NAMES, 100), **dict.fromkeys(ROUTED, 30)}
-    assert _err(_hidden(e, {"groups": PAIRS[0], "keep": {"0": keep}}), e.exact) > 10 * TOL
-
-
-def test_expert_formula_matches_the_kernel():
-    """Calibration works out by itself what each expert's down reads, so it has to agree with SGLang's kernel."""
-    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-    from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
-    torch.manual_seed(0)
-    experts, hidden, rows, n = 8, 64, 32, 16
-    w13 = (torch.randn(experts, 2 * rows, hidden, device="cuda", dtype=torch.bfloat16) * 0.3)
-    w2 = (torch.randn(experts, hidden, rows, device="cuda", dtype=torch.bfloat16) * 0.3)
-    x = torch.randn(n, hidden, device="cuda", dtype=torch.bfloat16)
-    weights = torch.softmax(torch.randn(n, 2, device="cuda"), -1).to(torch.bfloat16)
-    ids = torch.stack([torch.randperm(experts, device="cuda")[:2] for _ in range(n)])
-    config = MoeRunnerConfig(num_experts=experts, num_local_experts=experts, hidden_size=hidden,
-                             intermediate_size_per_partition=rows, top_k=2)
-    with mock.patch(f"{fused_moe.__name__}_triton_config.get_exec") as a, mock.patch(f"{fused_moe.__name__}.get_exec") as b:
-        a.return_value.deterministic.enable_deterministic_inference = False
-        b.return_value.moe.enable_fused_moe_sum_all_reduce = False
-        out = fused_moe.fused_experts(x.clone(), w13, w2, StandardTopKOutput(weights, ids, None), config).float()
-    mine = torch.zeros_like(out)
-    for t, k in itertools.product(range(n), range(2)):
-        gate, up = (x[t].float() @ w13[ids[t, k]].float().T).chunk(2, -1)
-        mine[t] += weights[t, k].float() * ((nn.functional.silu(gate) * up) @ w2[ids[t, k]].float().T)
-    assert (out - mine).norm() / out.norm() < 0.01
-
-
-def test_triple_runs_and_differs_from_sequential(e):
-    err = _err(_hidden(e, _plan([[0, 1, 2], [4, 5, 6]])), e.exact)
-    assert 0 < err < float("inf")
 
 
 def test_kl_scoring(e):
@@ -196,10 +146,20 @@ def test_kl_scoring(e):
     floor = e.m.measure(e.items, None)
     assert floor["tokens"] == sum(len(r["sol"]) - 1 for r in e.items)
     assert floor["kl"] < 5e-4 and floor["top1"] > 1 - 2 * e.tol
-    full = e.m.measure(e.items, _plan(PAIRS[3]))
-    pruned = e.m.measure(e.items, _plan(PAIRS[3], keep=5))
-    assert full["kl"] <= floor["kl"] + 1e-3
-    assert pruned["kl"] > max(10 * full["kl"], 1e-3)
+    planned = e.m.measure(e.items, {"groups": PAIRS[3]}, tokens=f"{e.tmp}/tokens.pt")
+    assert planned["kl"] > max(10 * floor["kl"], 1e-3)
+    _per_token_matches(torch.load(f"{e.tmp}/tokens.pt"), planned, e.items)
+
+
+def _per_token_matches(t: dict, result: dict, items: list) -> None:
+    """Each solution token after the first scored once, adding up to the plan's KL and top-1."""
+    by = {}
+    for rid, i in zip(t["rid"], t["index"]):
+        by.setdefault(rid, []).append(i)
+    assert {r: sorted(v) for r, v in by.items()} == {str(x["id"]): list(range(len(x["sol"]) - 1)) for x in items}
+    assert t["kl"].double().mean().item() == pytest.approx(result["kl"], rel=1e-6)
+    assert (t["exact"] == t["plan"]).double().mean().item() == pytest.approx(result["top1"])
+    assert ((t["p"] > 0) & (t["p"] <= 1)).all()
 
 
 class _Layer(nn.Module):
@@ -211,10 +171,31 @@ class _Layer(nn.Module):
         return self.scale * hidden_states + hidden_states ** 2
 
 
+def _stream(monkeypatch, started: bool) -> None:
+    import sglang.srt.layers.layer_boundary.residual as residual
+    stream = SimpleNamespace(export=lambda out: (out, None), residual="written" if started else None, pending=None)
+    monkeypatch.setattr(residual, "batch", SimpleNamespace(set_written=lambda x, fb: x, stream_of=lambda fb: stream))
+
+
 @pytest.fixture
 def plain_stream(monkeypatch):
-    stream = SimpleNamespace(export=lambda out: (out, None))
-    monkeypatch.setattr(replica, "residual_batch", SimpleNamespace(set_written=lambda x, fb: x, stream_of=lambda fb: stream))
+    """SGLang's residual stream as plain hidden states, mid-stack: a layer wrote it."""
+    _stream(monkeypatch, True)
+
+
+@pytest.fixture
+def new_stream(monkeypatch):
+    """The stream at the layer stack's entry, not started: its input is the embedding."""
+    _stream(monkeypatch, False)
+
+
+def _widening(scale: float) -> _Layer:
+    """A layer whose first stage starts the stack's stream by widening its input in two, as hyper-connections do."""
+    from sglang.srt.layers.layer_boundary.stage import StageBoundary
+    layer = _Layer(scale)
+    layer.stage = StageBoundary.__new__(StageBoundary)
+    layer.stage.declaration = SimpleNamespace(read=SimpleNamespace(init_residual=lambda h: torch.cat([h, h])))
+    return layer
 
 
 def _batch(mode: str):
@@ -223,18 +204,39 @@ def _batch(mode: str):
 
 @pytest.mark.parametrize("mode", ["decode", "verify"])
 def test_triple_matches_the_formula(plain_stream, mode):
-    """On decode steps, and on speculative decoding's verify passes."""
-    a, b, c, copy = _Layer(0.5), _Layer(0.7), _Layer(0.9), _Layer(0.8)
+    """On decode steps, and on speculative decoding's verify passes: every member reads h."""
+    a, b, c = _Layer(0.5), _Layer(0.7), _Layer(0.9)
     h = torch.tensor([0.1, -0.4, 0.3], dtype=torch.float64)
-    group, fb = [a, b, c], _batch(mode)
-    expected = a(h, fb) + (b(h, fb) - h) + (c(copy(h, fb), fb) - copy(h, fb))
-    got = replica._member(group, copy, 0, h, fb)
-    assert torch.allclose(got, expected.to(got.dtype))
-    assert replica._member(group, copy, 1, got, fb) is got
-    assert replica._member(group, copy, 2, got, fb) is got
+    group, fb = [[a], [b], [c]], _batch(mode)
+    got = plugin._member(group, a, h, fb)
+    assert torch.allclose(got, (a(h, fb) + (b(h, fb) - h) + (c(h, fb) - h)).to(got.dtype))
+    assert plugin._member(group, b, got, fb) is got
+    assert plugin._member(group, c, got, fb) is got
+
+
+@pytest.mark.parametrize("mode", ["decode", "verify"])
+def test_blocks_run_their_layers_in_sequence(plain_stream, mode):
+    """Blocks of two: each runs its layers one after the other on h, and the step adds their changes."""
+    a, b, c, d = _Layer(0.5), _Layer(0.7), _Layer(0.9), _Layer(0.3)
+    h = torch.tensor([0.1, -0.4, 0.3], dtype=torch.float64)
+    group, fb = [[a, b], [c, d]], _batch(mode)
+    got = plugin._member(group, a, h, fb)
+    assert torch.allclose(got, (b(a(h, fb), fb) + (d(c(h, fb), fb) - h)).to(got.dtype))
+    assert all(plugin._member(group, x, got, fb) is got for x in (b, c, d))
+
+
+@pytest.mark.parametrize("mode", ["decode", "verify"])
+def test_a_group_at_the_stacks_entry_reads_the_stream_it_starts(new_stream, mode):
+    """At the layer stack's entry h is the embedding: every member reads the stream the stack starts from it, as its
+    first stage makes it (Qwen4's hyper-connections widen it into 4 streams), and the step adds changes to that."""
+    a, b, c, d = (_widening(s) for s in (0.5, 0.7, 0.9, 0.3))
+    h = torch.tensor([0.1, -0.4, 0.3], dtype=torch.float64)
+    w, fb = torch.cat([h, h]), _batch(mode)
+    got = plugin._member([[a, b], [c, d]], a, h, fb)
+    assert torch.allclose(got, (b(a(w, fb), fb) + (d(c(w, fb), fb) - w)).to(got.dtype))
 
 
 def test_prefill_runs_layers_alone(plain_stream):
     a, b = _Layer(0.5), _Layer(0.7)
     h = torch.tensor([0.1, -0.4])
-    assert torch.equal(replica._member([a, b], _Layer(0.8), 1, h, _batch("extend")), b(h, None))
+    assert torch.equal(plugin._member([[a], [b]], b, h, _batch("extend")), b(h, None))

@@ -4,7 +4,6 @@ from __future__ import annotations
 import glob
 import json
 import math
-import random
 import re
 
 GSM8K_SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
@@ -52,18 +51,3 @@ def correct(text: str, gold: str) -> bool:
         return math.isclose(float(extract(text)), float(gold), abs_tol=1e-6)
     except ValueError:
         return gold in text if not re.fullmatch(r"-?\d+(\.\d+)?", gold) else False
-
-
-def windows(path: str, tok, n: int, length: int, seed: int = 0) -> list:
-    """`n` windows of `length` tokens from shuffled documents (a `text` column) joined by EOS, for calibration."""
-    docs = [r["text"] for r in _rows(path)]
-    random.Random(seed).shuffle(docs)
-    ids, out = [], []
-    for d in docs:
-        ids += tok(d, add_special_tokens=False)["input_ids"] + [tok.eos_token_id]
-        while len(ids) >= length and len(out) < n:
-            out.append(ids[:length])
-            ids = ids[length:]
-        if len(out) == n:
-            break
-    return out

@@ -1,31 +1,30 @@
 """p2p eval: full generation under a plan, with accuracy. p2p report: accuracy of generation directories, paired."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 
 from scipy.stats import binomtest
 
 from p2p import data
-from p2p.engine import open_model, parallel, solution
+from p2p.engine import Workers, solution
 
 
-def _generate(a, rows: list, k: int) -> None:
-    with open_model(a) as m:
-        if a.plan:
-            m.rpc("p2p_load_calibration", path=a.calib)
-            m.rpc("p2p_plan", plan=json.load(open(a.plan)))
-        for b in range(0, len(rows), 4 * a.batch):
-            chunk = rows[b: b + 4 * a.batch]
-            outs = m.generate([data.prompt_ids(m.tok, r["question"]) for r in chunk], a.max_new)
-            with open(f"{a.out}/shard_{k}.jsonl", "a") as f:
-                for r, o in zip(chunk, outs):
-                    f.write(json.dumps({"id": r["id"], "correct": None if r["gold"] is None else data.correct(o["text"], r["gold"]),
-                                        "n_tok": len(solution(o)), "truncated": o["meta_info"]["finish_reason"]["type"] == "length",
-                                        "passes": o["meta_info"].get("spec_verify_ct"),    # speculative decoding only
-                                        "completion_tokens": o["meta_info"]["completion_tokens"],
-                                        "ids": solution(o), "text": o["text"]}) + "\n")
-            print(f"[{k}] {b + len(chunk)}/{len(rows)}", flush=True)
+def _generate(a, m, k: int, rows: list) -> None:
+    if a.plan:
+        m.rpc("p2p_plan", plan=json.load(open(a.plan)))
+    for b in range(0, len(rows), 4 * a.batch):
+        chunk = rows[b: b + 4 * a.batch]
+        outs = m.generate([data.prompt_ids(m.tok, r["question"]) for r in chunk], a.max_new)
+        with open(f"{a.out}/shard_{k}.jsonl", "a") as f:
+            for r, o in zip(chunk, outs):
+                f.write(json.dumps({"id": r["id"], "correct": None if r["gold"] is None else data.correct(o["text"], r["gold"]),
+                                    "n_tok": len(solution(o)), "truncated": o["meta_info"]["finish_reason"]["type"] == "length",
+                                    "passes": o["meta_info"].get("spec_verify_ct"),    # speculative decoding only
+                                    "completion_tokens": o["meta_info"]["completion_tokens"],
+                                    "ids": solution(o), "text": o["text"]}) + "\n")
+        print(f"[{k}] {b + len(chunk)}/{len(rows)}", flush=True)
 
 
 def evaluate(a) -> int:
@@ -35,7 +34,8 @@ def evaluate(a) -> int:
     rows = [r for r in data.load(a.data) if r["id"] not in done][:a.n or None]
     workers = min(len(a.gpus) // a.tp, max(len(rows), 1))
     if rows:
-        parallel(a, _generate, [(a, rows[k::workers], k) for k in range(workers)])
+        with contextlib.closing(Workers(a, _generate, workers)) as w:
+            w.run([(rows[k::workers],) for k in range(workers)])
     a.dirs = [a.out]
     return report(a)
 

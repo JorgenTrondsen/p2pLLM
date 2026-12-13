@@ -1,8 +1,8 @@
 """A plan's steps across pipeline ranks (p2p.route). The layout on CPU; on four GPUs, one spread step against the same
-plan on one GPU, for each tiny family and kind of copy (attention, linear attention, sliding window, routed experts),
-and for the first pair, which the head embeds for. Requests go one at a time, so both run the same batches. The exact
-model, full copies and prepared replicas expanded to dense must give one GPU's numbers exactly; compact replicas round
-differently. Needs P2P_TEST_TOKENIZER, as test_sglang does:
+plan on one GPU, for each tiny family and kind of member (attention, linear attention, sliding window, routed experts,
+blocks of two layers), and for the first pair, which the head embeds for. Requests go one at a time, so both run the
+same batches. The exact model gives one GPU's numbers exactly, a plan within the rounding of prompts sent on as one
+tensor. Needs P2P_TEST_TOKENIZER, as test_sglang does:
 
     CUDA_VISIBLE_DEVICES=0,1,2,3 pytest tests/test_route.py -s
 """
@@ -16,46 +16,58 @@ from unittest import mock
 import pytest
 import torch
 
-from p2p.route import Rank, layout, partners, sources, targets
+from p2p.route import Rank, layout, sources, targets
+from test_sglang import plain_stream  # noqa: F401 (a fixture)
 
 GROUPS = [[0, 1], [2, 3], [4, 5], [6, 7]]
 
 
 def test_a_spread_pair_gets_a_rank_per_member():
-    assert layout(GROUPS, "2", 8) == [Rank(0, 2, 0, 0, None, 0), Rank(2, 3, 1, 1, 0, 2), Rank(2, 4, 1, 1, 1, 3),
-                                      Rank(4, 8, 2, 3, None, 4)]
+    assert layout(GROUPS, "2", 8) == [Rank(0, 2, 0, 0, None), Rank(2, 3, 1, 1, 0), Rank(3, 4, 1, 1, 1),
+                                      Rank(4, 8, 2, 3, None)]
 
 
 def test_members_run_at_once_on_passes_and_in_order_in_prefill():
     ranks = layout(GROUPS, "2", 8)
     assert [sources(ranks, i, True) for i in range(4)] == [[3], [0], [0], [1, 2]]     # rank 0's input: the head's
-    assert [targets(ranks, i, True) for i in range(4)] == [[2, 1], [3], [3], [0]]     # embedding of the next tokens;
-    # the replica's rank, which runs two layers, is served first
+    assert [targets(ranks, i, True) for i in range(4)] == [[1, 2], [3], [3], [0]]     # embedding of the next tokens
     assert [sources(ranks, i, False) for i in range(4)] == [[3], [0], [1], [2]]    # prefill: each layer on its rank
     assert [targets(ranks, i, False) for i in range(4)] == [[1], [2], [3], [0]]
-    assert [partners(ranks, i) for i in range(4)] == [(None, None), (2, None), (None, 1), (None, None)]
 
 
 def test_the_head_embeds_for_a_spread_first_pair():
     ranks = layout(GROUPS, "0", 8, "4")                     # and the rest cut in two at layer 4
-    assert ranks == [Rank(0, 1, 0, 0, 0, 0), Rank(0, 2, 0, 0, 1, 1), Rank(2, 4, 1, 1, None, 2), Rank(4, 8, 2, 3, None, 4)]
+    assert ranks == [Rank(0, 1, 0, 0, 0), Rank(1, 2, 0, 0, 1), Rank(2, 4, 1, 1, None), Rank(4, 8, 2, 3, None)]
     assert [sources(ranks, i, True) for i in range(4)] == [[3], [3], [0, 1], [2]]
-    assert [targets(ranks, i, True) for i in range(4)] == [[2], [2], [3], [1, 0]]
+    assert [targets(ranks, i, True) for i in range(4)] == [[2], [2], [3], [0, 1]]
     assert [sources(ranks, i, False) for i in range(4)] == [[3], [0], [1], [2]]
     assert [targets(ranks, i, False) for i in range(4)] == [[1], [2], [3], [0]]
-    assert [partners(ranks, i) for i in range(4)] == [(1, None), (None, 0), (None, None), (None, None)]
 
 
 def test_a_spread_triple_and_single_layers():
     ranks = layout([[0, 1], [2, 3, 4], [5, 6]], "all", 8)
-    assert [(r.start, r.end, r.member) for r in ranks] == [(0, 1, 0), (0, 2, 1), (2, 3, 0), (3, 4, 1), (3, 5, 2),
-                                                           (5, 6, 0), (5, 7, 1), (7, 8, None)]
+    assert [(r.start, r.end, r.member) for r in ranks] == [(0, 1, 0), (1, 2, 1), (2, 3, 0), (3, 4, 1), (4, 5, 2),
+                                                           (5, 6, 0), (6, 7, 1), (7, 8, None)]
     assert sources(ranks, 5, True) == [2, 3, 4]
-    assert targets(ranks, 0, True) == [4, 2, 3]             # the triple's replica rank first, the others in order
+    assert targets(ranks, 0, True) == [2, 3, 4]
     assert [targets(ranks, i, False) for i in range(2, 5)] == [[3], [4], [5]]
-    assert [partners(ranks, i) for i in range(2, 5)] == [(None, None), (4, None), (None, 3)]   # layer 3 feeds its copy
     singles = layout([[2, 3]], "all", 6)                    # layers 1 and 4 each on a rank of their own
-    assert [(r.start, r.end) for r in singles] == [(0, 1), (1, 2), (2, 3), (2, 4), (4, 5), (5, 6)]
+    assert [(r.start, r.end) for r in singles] == [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]
+
+
+def test_a_plan_of_blocks_gets_a_rank_per_block():
+    """Blocks of two (p2p scan --block 2): a spread group's blocks and every other block on a rank each, one step."""
+    ranks = layout([[[2, 3], [4, 5]], [[8, 9], [10, 11], [12, 13]]], "all", 16)
+    assert ranks == [Rank(0, 2, 0, 0, None), Rank(2, 4, 1, 1, 0), Rank(4, 6, 1, 1, 1), Rank(6, 8, 2, 2, None),
+                     Rank(8, 10, 3, 3, 0), Rank(10, 12, 3, 3, 1), Rank(12, 14, 3, 3, 2), Rank(14, 16, 4, 4, None)]
+    assert [sources(ranks, i, True) for i in (1, 3, 4, 7)] == [[0], [1, 2], [3], [4, 5, 6]]
+    assert [targets(ranks, i, True) for i in (0, 2, 6, 7)] == [[1, 2], [3], [7], [0]]
+    assert [sources(ranks, i, False) for i in range(1, 8)] == [[i - 1] for i in range(1, 8)]    # prefill: in order
+    first = layout([[[0, 1], [2, 3]]], "all", 8)          # the head embeds for both
+    assert [(r.start, r.end, r.member) for r in first] == [(0, 2, 0), (2, 4, 1), (4, 6, None), (6, 8, None)]
+    assert [sources(first, i, True) for i in range(4)] == [[3], [3], [0, 1], [2]]
+    with pytest.raises(ValueError):
+        layout([[[1, 2], [3, 4]]], "all", 8)                # not the scan's blocks
 
 
 def test_the_last_step_cannot_be_spread_and_runs_are_cut_at_steps():
@@ -63,7 +75,7 @@ def test_the_last_step_cannot_be_spread_and_runs_are_cut_at_steps():
         layout(GROUPS, "6", 8)
     with pytest.raises(ValueError):
         layout(GROUPS, "0", 8, "5")                         # inside the pair [4, 5]
-    assert [(r.start, r.end) for r in layout(GROUPS, "2", 8, "6")] == [(0, 2), (2, 3), (2, 4), (4, 6), (6, 8)]
+    assert [(r.start, r.end) for r in layout(GROUPS, "2", 8, "6")] == [(0, 2), (2, 3), (3, 4), (4, 6), (6, 8)]
 
 
 def test_other_ranks_get_a_verify_output_slim_and_whole_again():
@@ -370,68 +382,26 @@ def test_the_head_streams_a_passs_tokens_once_and_its_end_with_sglangs(monkeypat
         assert len(ahead) == {"length": 4, "stop token": 4, "stop string": 3, "last token": 4, "none": 4}[end], ahead
 
 
-@pytest.mark.parametrize("mixer", ["attention", "linear"])
-def test_the_replicas_rank_makes_the_copied_layers_state_inputs_bit_for_bit(mixer):
-    """The copied layer's input projections (the column-parallel ones beside its attention module, by type) compute
-    each run of blocks kept, or not, as a GEMM of its own; the copy holding just the kept blocks (a twin) gets the same
-    bits for them, zeros for the rest. A projection kept whole is SGLang's own GEMM, a request at a time. Nothing is left unplanned."""
-    from sglang.srt.layers.linear import ColumnParallelLinear
-    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-    from p2p import replica
-    torch.manual_seed(0)
-
-    class Proj(ColumnParallelLinear):
-        def __init__(self, sizes: list, cols: int):
-            torch.nn.Module.__init__(self)
-            self.output_partition_sizes, self.gather_output, self.skip_bias_add, self.bias = sizes, False, False, None
-            self.quant_method = UnquantizedLinearMethod()
-            self.weight = torch.nn.Parameter(torch.randn(sum(sizes), cols).to(torch.bfloat16), requires_grad=False)
-
-        def forward(self, x):
-            return torch.nn.functional.linear(x, self.weight), None
-
-    def layer():
-        m, mix, m.mlp = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
-        m.mlp.gate_up_proj = Proj([96, 96], 64)            # beside no attention module: not an input
-        if mixer == "attention":
-            mix.qkv_proj, mix.attn, m.self_attn = Proj([32, 16, 16], 64), type("RadixAttention", (torch.nn.Module,), {})(), mix
-        else:
-            mix.in_proj_qkvz, mix.in_proj_ba = Proj([16, 16, 32, 32], 64), Proj([4, 4], 64)
-            mix.attn, m.linear_attn = type("RadixLinearAttention", (torch.nn.Module,), {})(), mix
-        return m
-    exact, copy = layer(), layer()          # the copy: the replica, its own (pruned) weights
-    found = replica.inputs(exact)
-    assert found == ({"self_attn.qkv_proj": [(0, 32), (32, 48), (48, 64)]} if mixer == "attention" else
-                     {"linear_attn.in_proj_qkvz": [(0, 16), (16, 32), (32, 64), (64, 96)],
-                      "linear_attn.in_proj_ba": [(0, 4), (4, 8)]})
-    staged = replica.staged(exact)
-    needed = {path: {i for i in range(len(blocks)) if i % 2} for path, blocks in found.items()}     # every other one
-    replica.split(exact, needed)
-    twin, held = replica.twin(copy, staged, needed)
-    x = torch.randn(7, 64).to(torch.bfloat16)
-    for path, blocks in found.items():
-        mine, theirs = exact.get_submodule(path)(x)[0], twin.get_submodule(path)(x)[0]
-        for i, (a, b) in enumerate(blocks):
-            assert torch.equal(mine[:, a:b], theirs[:, a:b]) if i in needed[path] else not theirs[:, a:b].any()
-        whole = torch.nn.functional.linear(x, exact.get_submodule(path).weight)
-        assert torch.allclose(mine.float(), whole.float(), rtol=2e-2, atol=2e-2)     # SGLang's GEMM, within rounding
-    assert held == sum(2 * 64 * (b - a) for path, blocks in found.items() for i, (a, b) in enumerate(blocks)
-                       if i in needed[path])
-    assert all(type(copy.get_submodule(p)) is Proj for p in found)     # the twin leaves the copy as it was
-    whole = {path: set(range(len(blocks))) for path, blocks in found.items()}     # all kept: SGLang's own GEMM
-    replica.split(exact, whole)
-    twin = replica.twin(copy, staged, whole)[0]
-    own = {p: exact.get_submodule(p) for p in found}
-    assert all(torch.equal(m(x)[0], type(m).forward(m, x)[0]) for m in own.values())
-    for at in (None, [0, 3, 7]):            # two requests' rows: each as it is alone
-        with mock.patch.object(replica, "SEGMENTS", at):
-            assert all(torch.equal(twin.get_submodule(p)(x)[0], m(x)[0]) for p, m in own.items())
-            joined = {p: m(x)[0] for p, m in own.items()}
-    assert all(torch.equal(joined[p][a:b], type(m).forward(m, x[a:b])[0])
-               for p, m in own.items() for a, b in ((0, 3), (3, 7)))
-    replica.split(exact, needed)
-    replica.remove(torch.nn.ModuleList([exact]))
-    assert not any("forward" in m.__dict__ for m in exact.modules())
+@pytest.mark.parametrize("mode", ["decode", "verify"])
+def test_a_spread_members_part_reads_the_steps_input(plain_stream, mode):
+    """Member k's rank sends b(h) for the first member, b(h) - h for the others, b its layer or block: their sum is
+    p2p.plugin's; a block's later layer passes it on; in prefill each layer runs alone. In the first step, h is the
+    head's embedding, also where it came as a stream written: each member reads the stream the stack starts from it."""
+    from test_sglang import _batch, _Layer, _widening
+    from p2p import plugin, route
+    a, b, c, d = _Layer(0.5), _Layer(0.7), _Layer(0.9), _Layer(0.3)
+    h, fb = torch.tensor([0.1, -0.4, 0.3], dtype=torch.float64), _batch(mode)
+    parts = [route._member([layer], k, False, layer, h, fb) for k, layer in enumerate((a, b, c))]
+    assert torch.allclose(parts[0] + parts[1] + parts[2], plugin._member([[a], [b], [c]], a, h, fb))
+    blocks = [route._member([a, b], 0, False, a, h, fb), route._member([c, d], 1, False, c, h, fb)]
+    assert torch.allclose(blocks[0] + blocks[1], plugin._member([[a, b], [c, d]], a, h, fb))
+    assert route._member([a, b], 0, False, b, blocks[0], fb) is blocks[0]
+    assert torch.equal(route._member([b], 1, False, b, h, _batch("extend")), b(h, None))
+    assert torch.equal(route._member([a, b], 0, False, b, h, _batch("extend")), b(h, None))
+    a, b, c, d = (_widening(s) for s in (0.5, 0.7, 0.9, 0.3))
+    w = torch.cat([h, h])
+    first = [route._member([a, b], 0, True, a, h, fb), route._member([c, d], 1, True, c, h, fb)]
+    assert torch.allclose(first[0] + first[1], b(a(w, fb), fb) + (d(c(w, fb), fb) - w))
 
 
 def test_the_head_holds_only_the_drafts_it_needs():
@@ -494,7 +464,7 @@ def _hidden(m, items: list, plan, tmp: str, tag: str) -> dict:
     """The final hidden states per solution token, teacher forced under a plan, one request at a time."""
     path = f"{tmp}/{tag}.pt"
     m.rpc("p2p_plan", plan=plan)
-    # the first prompt goes whole between ranks (prompts._layout): unforced, so it is neither scored nor kept
+    # one unforced request first, alike on one GPU and routed: neither scored nor kept
     m.engine.generate(input_ids=[[1000, 1001]], sampling_params={"temperature": 0, "max_new_tokens": 1})
     m.rpc("p2p_record", on=True)
     for r in items:
@@ -504,26 +474,26 @@ def _hidden(m, items: list, plan, tmp: str, tag: str) -> dict:
     return {k.split("/")[1]: v.float() for k, v in torch.load(_wait(path)).items() if k.startswith(tag + "/")}
 
 
-CASES = {"qwen3": ("qwen3", GROUPS, "2", ""), "qwen3_5": ("qwen3_5", GROUPS, "2", ""),   # copies layer 2
-         "qwen3_5 attention copy": ("qwen3_5", [[0, 1], [3, 4], [6, 7]], "3", ""),        # copies layer 3
-         "qwen3 first pair": ("qwen3", GROUPS, "0", "4"),       # copies layer 0: the head embeds for both members
+CASES = {"qwen3": ("qwen3", GROUPS, "2", ""), "qwen3_5": ("qwen3_5", GROUPS, "2", ""),   # linear, full attention
+         "qwen3_5 attention first": ("qwen3_5", [[0, 1], [3, 4], [6, 7]], "3", ""),        # full attention, linear
+         "qwen3 first pair": ("qwen3", GROUPS, "0", "4"),       # the head embeds for both members
          "qwen3_5 first pair": ("qwen3_5", GROUPS, "0", "4"),
-         "gemma4 first pair": ("gemma4", GROUPS, "0", "4"),      # a sliding-window copy; Gemma scales its embedding
-         "gemma4 full attention copy": ("gemma4", [[0, 1], [3, 4], [6, 7]], "3", ""),
-         "qwen3_5_moe": ("qwen3_5_moe", GROUPS, "2", ""),         # routed experts in the copy, every one used per token
+         "gemma4 first pair": ("gemma4", GROUPS, "0", "4"),      # sliding windows; Gemma scales its embedding
+         "gemma4 full attention": ("gemma4", [[0, 1], [3, 4], [6, 7]], "3", ""),
+         "qwen3_5 blocks": ("qwen3_5", [[[2, 3], [4, 5]]], "all", ""),      # blocks of two, a rank each
+         "qwen3_5 first blocks": ("qwen3_5", [[[0, 1], [2, 3]]], "all", ""),    # the head embeds for both
+         "gemma4 blocks": ("gemma4", [[[2, 3], [4, 5]]], "all", ""),
+         "qwen3_5_moe": ("qwen3_5_moe", GROUPS, "2", ""),         # routed experts, every one used per token
          "qwen3_5_moe first pair": ("qwen3_5_moe", GROUPS, "0", "4")}
 
 
 @pytest.fixture(scope="module", params=list(CASES))
 def runs(request, tmp_path_factory):
-    """"one": {"exact", "full", "pruned"} and "routed": {"exact", "full"}: hidden states per request; "prepared":
-    {"dense", "compact"}: under the pruned plan, with its replica prepared ahead of time (p2p.prepare) and expanded or
-    kept compact; "held": {form: {rank: {"layers": {layer: {"zero", "bytes"}}, "embedding": bytes}}} under those;
-    "copied": the copied layer; "exact", "replica": the ranks holding it exact and as the replica."""
+    """"one" and "routed": {"exact", "plan"}: hidden states per request on one GPU and on four ranks; "held": {rank:
+    what it holds (p2p_held)}; "ranks": the layout."""
     if torch.cuda.device_count() < 4:
         pytest.skip("needs four GPUs")
-    from test_sglang import _checkpoint, _plan
-    from p2p import prepare
+    from test_sglang import _checkpoint
     from p2p.engine import Model
     (kind, groups, spread, split), tmp = CASES[request.param], str(tmp_path_factory.mktemp("route"))
     path = _checkpoint(kind)
@@ -531,40 +501,27 @@ def runs(request, tmp_path_factory):
     token = lambda: rng.randrange(1000, 100000)
     items = [{"id": i, "prompt": [token() for _ in range(8 + 5 * i)], "sol": [token() for _ in range(16 + 3 * i)]}
              for i in range(4)]
-    plans = {"exact": None, "full": _plan(groups), "pruned": _plan(groups, keep=33)}
-    json.dump(plans["full"], open(f"{tmp}/plan.json", "w"))
-    json.dump(plans["pruned"], open(f"{tmp}/pruned.json", "w"))
+    plans = {"exact": None, "plan": {"groups": groups}}
+    json.dump(plans["plan"], open(f"{tmp}/plan.json", "w"))
     args = dict(tp=1, batch=4, max_total_tokens=8192, skip_server_warmup=True, dtype="float16")
-    out = {"prepared": {}, "held": {}}
+    out = {}
     m = Model(path, **args)
     try:
-        m.calibrate([[token() for _ in range(64)] for _ in range(8)], f"{tmp}/calib.pt")
         out["one"] = {name: _hidden(m, items, p, tmp, f"one_{name}") for name, p in plans.items()}
     finally:
         m.close()
-    prepare.replicas(SimpleNamespace(model=path, plan=f"{tmp}/pruned.json", calib=f"{tmp}/calib.pt", out=f"{tmp}/replicas",
-                                     layers=[int(spread)], dtype="float16", mem_fraction=0.5))
     env = {"P2P_PP_SPREAD": spread, "P2P_PP_SPLIT": split, "P2P_PP_PLAN": f"{tmp}/plan.json",
            "P2P_PP_STREAM": "0"}                   # forced passes of one token: whole
-    for form in ("", "dense", "compact"):
-        replicas = {"P2P_PP_REPLICAS": f"{tmp}/replicas", "P2P_PP_REPLICA_FORM": form, "P2P_PP_PLAN": f"{tmp}/pruned.json",
-                    "P2P_PP_CALIB": f"{tmp}/calib.pt"} if form else {}     # a deployment's plan is its replicas' plan
-        with mock.patch.dict(os.environ, env | replicas):
-            m = Model(path, pp_size=4, **args)
-            try:
-                m.rpc("p2p_load_calibration", path=f"{tmp}/calib.pt")       # for the groups stages run whole
-                if not form:
-                    out["routed"] = {name: _hidden(m, items, plans[name], tmp, f"routed_{name}") for name in ("exact", "full")}
-                    continue
-                out["prepared"][form] = _hidden(m, items, plans["pruned"], tmp, f"prepared_{form}")
-                os.makedirs(f"{tmp}/held_{form}")
-                m.rpc("p2p_held", path=f"{tmp}/held_{form}")
-                out["held"][form] = {i: json.load(open(_wait(f"{tmp}/held_{form}/pp{i}.json"))) for i in range(4)}
-            finally:
-                m.close()
-    ranks = layout(groups, spread, 8, split)
-    exact, replica = (next(i for i in range(4) if partners(ranks, i)[j] is not None) for j in (0, 1))
-    return SimpleNamespace(**out, copied=int(spread), exact=exact, replica=replica)
+    with mock.patch.dict(os.environ, env):
+        m = Model(path, pp_size=4, **args)
+        try:
+            out["routed"] = {name: _hidden(m, items, p, tmp, f"routed_{name}") for name, p in plans.items()}
+            os.makedirs(f"{tmp}/held")
+            m.rpc("p2p_held", path=f"{tmp}/held")
+            out["held"] = {i: json.load(open(_wait(f"{tmp}/held/pp{i}.json"))) for i in range(4)}
+        finally:
+            m.close()
+    return SimpleNamespace(**out, ranks=layout(groups, spread, 8, split))
 
 
 def _diff(a: dict, b: dict, at=slice(None)) -> float:
@@ -572,81 +529,30 @@ def _diff(a: dict, b: dict, at=slice(None)) -> float:
     return max((a[k][at] - b[k][at]).abs().max().item() for k in a)
 
 
-def test_the_exact_model_matches_one_gpu(runs):
-    assert _diff(runs.routed["exact"], runs.one["exact"]) == 0
-
-
-def test_full_copies_match_one_gpu_within_rounding(runs):
-    """Under a plan a prompt goes between ranks as one tensor (route._one_tensor): the next layer's norm reads the sum
-    rounded to the model's dtype, a rounding step on some values, far less than pruning changes."""
-    err, pruning = _err(runs.routed["full"], runs.one["full"]), _err(runs.one["pruned"], runs.one["full"])
-    print(f"\nfull copies against one GPU: {err:.6f}; pruning's own change: {pruning:.4f}")
-    assert err < 0.02 * pruning
-
-
-def test_prepared_replicas_expanded_match_one_gpu(runs):
-    """Pruned ahead of time from the checkpoint, they are the replicas pruned on one GPU, weight for weight: off by
-    the prompts' rounding (as full copies are) only."""
-    err, full = _err(runs.prepared["dense"], runs.one["pruned"]), _err(runs.routed["full"], runs.one["full"])
-    print(f"\nprepared replicas against one GPU: {err:.6f}; full copies': {full:.6f}")
-    assert err < 3 * full + 1e-4
-    assert _diff(runs.prepared["dense"], runs.one["full"]) > 0      # pruning changed something
-
-
-def test_the_replicas_rank_holds_the_copied_layer_only_pruned(runs):
-    held = {(rank, int(layer)): x["zero"] for rank, h in runs.held["dense"].items() for layer, x in h["layers"].items()}
-    assert held[runs.replica, runs.copied] > 0.6                # the last member's rank: keep 33
-    assert all(zero < 0.01 for (rank, layer), zero in held.items() if (rank, layer) != (runs.replica, runs.copied))
-
-
-def test_only_the_head_holds_the_embedding(runs):
-    assert [runs.held["compact"][i]["embedding"] > 0 for i in range(4)] == [False, False, False, True]
-
-
 def _err(a: dict, b: dict) -> float:
     return max(((a[k] - b[k]).norm() / b[k].norm()).item() for k in b)
 
 
-def test_compact_replicas_match_one_gpu_within_rounding(runs):
-    """The compact kernel rounds differently: far less than pruning itself changes, on one GPU."""
-    err, pruning = _err(runs.prepared["compact"], runs.one["pruned"]), _err(runs.one["pruned"], runs.one["full"])
-    print(f"\ncompact against one GPU: {err:.4f}; pruning's own change: {pruning:.4f}")
-    assert 0 < err < 0.1 * pruning
+def test_the_exact_model_matches_one_gpu(runs):
+    assert _diff(runs.routed["exact"], runs.one["exact"]) == 0
 
 
-def test_a_compact_replica_costs_about_its_size(runs):
-    exact = runs.held["compact"][runs.exact]["layers"][str(runs.copied)]["bytes"]
-    replica = runs.held["compact"][runs.replica]["layers"][str(runs.copied)]["bytes"]     # compact, keep 33
-    assert replica < 0.6 * exact
+def test_a_plan_matches_one_gpu_within_rounding(runs):
+    """Under a plan a prompt goes between ranks as one tensor (route._one_tensor): the next layer's norm reads the sum
+    rounded to the model's dtype, a rounding step on some values, far less than the plan changes."""
+    err, change = _err(runs.routed["plan"], runs.one["plan"]), _err(runs.one["plan"], runs.one["exact"])
+    print(f"\nthe plan on four ranks against one GPU: {err:.6f}; the plan's own change: {change:.4f}")
+    assert err < 0.02 * change
 
 
-def test_the_replicas_rank_makes_each_passs_update_itself(runs):
-    """On passes nothing goes from the copied layer's rank to the replica's, which makes each pass's update from the
-    copied layer's state rows: only prefills' updates are sent (4 requests at most, in one batch or more, and the
-    first prompt, _hidden)."""
-    exact, replica = runs.held["compact"][runs.exact], runs.held["compact"][runs.replica]
-    assert replica["updates"]["made"] > 0 and exact["updates"]["made"] == 0
-    assert 0 < exact["updates"]["sent"] <= 5 and replica["updates"]["sent"] == 0
-    assert replica["state_rows"] > 0 and exact["state_rows"] == 0
-    assert replica["state_rows"] < 0.5 * exact["layers"][str(runs.copied)]["bytes"]
-    # what the K/V or state come from, the same on both ranks: an attention layer's k, v, not q; a linear-attention
-    # layer's q, k, v, not z, which SGLang hands its call but only gates the output with
-    blocks = replica["state_blocks"]
-    assert blocks and blocks == exact["state_blocks"]
-    assert all(0 not in b for p, b in blocks.items() if p.endswith("qkv_proj"))
-    assert all(b == [0, 1, 2] for p, b in blocks.items() if p.endswith("in_proj_qkvz"))
+def test_each_rank_holds_only_its_own_layers(runs):
+    """A spread member's rank holds its layer or block, no other: nothing of the layer before it."""
+    assert {i: sorted(map(int, h["layers"])) for i, h in runs.held.items()} == \
+        {i: list(range(r.start, r.end)) for i, r in enumerate(runs.ranks)}
 
 
-def test_the_replicas_rank_never_holds_the_copied_layer_whole(runs):
-    """It builds, loads and post-processes the copied layer's projections on the CPU, as its compact replica replaces
-    them, so they never reach the GPU: the most of its weights there while loading is what they are after, but for
-    SGLang's own passing needs (a fixed 256 MiB here, far more than these tiny layers)."""
-    exact, replica = runs.held["compact"][runs.exact], runs.held["compact"][runs.replica]
-    loaded, layer = replica["loaded"], exact["layers"][str(runs.copied)]["bytes"]
-    print(f"\nthe copied layer: {layer} bytes exact, {loaded['on_cpu']} loaded on the CPU on the replica's rank; beyond "
-          f"what that rank holds after loading, {loaded['peak'] - loaded['after']} bytes at most while loading, and "
-          f"{exact['loaded']['peak'] - exact['loaded']['after']} on the copied layer's rank")
-    assert loaded["on_cpu"] >= 0.9 * layer and exact["loaded"]["on_cpu"] == 0
+def test_only_the_head_holds_the_embedding(runs):
+    assert [runs.held[i]["embedding"] > 0 for i in range(4)] == [False, False, False, True]
 
 
 def _const(**kw) -> dict:
@@ -656,24 +562,19 @@ def _const(**kw) -> dict:
 
 @pytest.mark.parametrize("draft", ["chain", "tree", "chain streamed", "chain fewer"])
 def test_drafting_gives_one_gpus_tokens(tmp_path, draft):
-    """Tiny Qwen3.5 drafting 3 with its MTP layer, under a full copy of layer 0 and a prepared pruned one: verify
-    passes go step to step too, and the copy keeps its own K/V and state only within a pass. A chain, a tree (2
-    candidates a step, 6 tokens a pass, in bfloat16 as SGLang's tree kernel needs), chains streamed in pieces, sent from
-    the head's draft graphs as trees are, and sending 2 rows a request (P2P_PP_ROWS), the rest of the ring's window run
-    on zeros and never committed. Prompts go apart (P2P_PP_PROMPT_SUM=0), so one GPU's tokens bit for bit."""
+    """Tiny Qwen3.5 drafting 3 with its MTP layer, its first pair spread: verify passes go step to step too. A chain, a
+    tree (2 candidates a step, 6 tokens a pass, in bfloat16 as SGLang's tree kernel needs), chains streamed in pieces,
+    sent from the head's draft graphs as trees are, and sending 2 rows a request (P2P_PP_ROWS), the rest of the ring's
+    window run on zeros and never committed. Prompts go apart (P2P_PP_PROMPT_SUM=0), so one GPU's tokens bit for bit."""
     tree, fewer = draft == "tree", draft.endswith("fewer")
     streamed = "streamed" in draft or fewer     # P2P_PP_ROWS takes the rows of passes sent from the draft
     if torch.cuda.device_count() < 4:
         pytest.skip("needs four GPUs")
-    from test_sglang import _plan
     from test_spec import _with_mtp
-    from p2p import prepare
     from p2p.engine import Model, speculative
-    path, plans = _with_mtp(), {"full": _plan(GROUPS), "pruned": _plan(GROUPS, keep=33)}
-    json.dump(plans["full"], open(f"{tmp_path}/plan.json", "w"))
-    json.dump(plans["pruned"], open(f"{tmp_path}/pruned.json", "w"))
+    path, plan = _with_mtp(), {"groups": GROUPS}
+    json.dump(plan, open(f"{tmp_path}/plan.json", "w"))
     rng = random.Random(0)
-    windows = [[rng.randrange(1000, 100000) for _ in range(64)] for _ in range(8)]
     prompts = [[rng.randrange(1000, 20000) for _ in range(8 + 5 * i)] for i in range(4)]
     params = [{"temperature": 0, "max_new_tokens": 12 + 4 * i, "ignore_eos": True} for i in range(4)]
     dtype = "bfloat16" if tree else "float16"
@@ -682,20 +583,13 @@ def test_drafting_gives_one_gpus_tokens(tmp_path, draft):
     env = {"P2P_PP_SPREAD": "0", "P2P_PP_SPLIT": "4", "P2P_PP_PLAN": f"{tmp_path}/plan.json",
            "SGLANG_ENABLE_PP_SPEC": "1", "P2P_PP_PROMPT_SUM": "0", "P2P_PP_STREAM": "1,2" if streamed else "0",
            **({"P2P_PP_ROWS": "2"} if fewer else {})}
-    ready = lambda form: env | {"P2P_PP_REPLICAS": f"{tmp_path}/replicas", "P2P_PP_REPLICA_FORM": form,
-                                "P2P_PP_PLAN": f"{tmp_path}/pruned.json", "P2P_PP_CALIB": f"{tmp_path}/calib.pt"}
     ids = {}
-    for name, extra, patch, kinds in [("one", {}, {}, ("full", "pruned")), ("routed", {"pp_size": 4}, env, ("full",)),
-                                      ("dense", {"pp_size": 4}, ready("dense"), ("pruned",)),
-                                      ("compact", {"pp_size": 4}, ready("compact"), ("pruned",))]:
+    for name, extra, patch, kinds in [("one", {}, {}, ("exact", "plan")), ("routed", {"pp_size": 4}, env, ("plan",))]:
         with mock.patch.dict(os.environ, patch):
             m = Model(path, **args, **extra)
             try:
-                if name == "one":
-                    m.calibrate(windows, f"{tmp_path}/calib.pt")
-                m.rpc("p2p_load_calibration", path=f"{tmp_path}/calib.pt")
                 for kind in kinds:
-                    m.rpc("p2p_plan", plan=plans[kind])
+                    m.rpc("p2p_plan", plan=plan if kind == "plan" else None)
                     ids[name, kind] = [m.engine.generate(input_ids=[x], sampling_params=y)[0]["output_ids"]
                                        for x, y in zip(prompts, params)]
                 if name != "one":
@@ -704,7 +598,7 @@ def test_drafting_gives_one_gpus_tokens(tmp_path, draft):
                     held = [json.load(open(_wait(f"{tmp_path}/held_{name}/pp{i}.json"))) for i in range(4)]
                     assert [h["scratch_rows"] for h in held] == [1] * 4, held      # one launch's scratch rows
                     # verified a request at a time, the ranks but the head hold one request's rows for all their linear
-                    # layers (the replica's rank: its own and the copy's)
+                    # layers
                     sets = [h["scratch_sets"] for h in held[:-1] if h["scratch_sets"] is not None]
                     assert sets and set(sets) == {1}, held
                     # rank 0 holds linear attention only: FlashInfer's buffers given back; never on the head
@@ -722,40 +616,30 @@ def test_drafting_gives_one_gpus_tokens(tmp_path, draft):
                         assert 1 < sent["tree_rows"] / sent["trees"] < 3.5, sent
             finally:
                 m.close()
-        if name == "one":
-            prepare.replicas(SimpleNamespace(model=path, plan=f"{tmp_path}/pruned.json", calib=f"{tmp_path}/calib.pt",
-                                             out=f"{tmp_path}/replicas", layers=[0], dtype=dtype, mem_fraction=0.5))
-    assert ids["routed", "full"] == ids["one", "full"]
-    assert ids["dense", "pruned"] == ids["one", "pruned"]
-    assert ids["one", "pruned"] != ids["one", "full"]
-    # A compact replica rounds differently, so greedy tokens may part ways; they must all be there.
-    assert [len(x) for x in ids["compact", "pruned"]] == [len(x) for x in ids["one", "pruned"]]
-    agree = [next((j for j, (u, v) in enumerate(zip(x, y)) if u != v), len(x))
-             for x, y in zip(ids["compact", "pruned"], ids["one", "pruned"])]
-    print(f"\ndrafting with compact replicas: tokens agreeing with one GPU before they part: {agree} of "
-          f"{[len(x) for x in ids['one', 'pruned']]}")
+    assert ids["routed", "plan"] == ids["one", "plan"]
+    assert ids["one", "plan"] != ids["one", "exact"]       # the plan changes the tokens, so their match counts
 
 
 @pytest.mark.parametrize("groups,spread,split", [(GROUPS, "0", "4"), (GROUPS, "2", ""), ([[0, 1]], "0", "3"),
-                                                 ([[0, 1]], "0", "4")],
-                         ids=["first pair", "pair 2", "plain layer", "several plain steps"])
+                                                 ([[0, 1]], "0", "4"), ([[[2, 3], [4, 5]]], "all", ""),
+                                                 ([[[0, 1], [2, 3]]], "all", "")],
+                         ids=["first pair", "pair 2", "plain layer", "several plain steps", "blocks", "first blocks"])
 def test_streamed_passes_give_one_gpus_tokens(tmp_path, groups, spread, split):
-    """Verify passes streamed in pieces (P2P_PP_STREAM): tiny Qwen3.5 drafting a tree with its MTP layer, a full copy
-    spread, on four layouts (a pair's members, a group whole, a plain layer, a rank of several steps). In pieces of 2,
+    """Verify passes streamed in pieces (P2P_PP_STREAM): tiny Qwen3.5 drafting a tree with its MTP layer, a plan
+    spread, on six layouts (a pair's members, a group whole, a plain layer, a rank of several steps, blocks of two a
+    rank each, first or not). In pieces of 2,
     with the head's early stop and without, one GPU's tokens exactly. With the root in a piece of its own it takes
     cuBLAS's one-row matmuls, which round otherwise, so its tokens may part and only their number is checked. The same
     tokens (first pair) drafting over half the vocabulary only. Prompts go apart (P2P_PP_PROMPT_SUM=0), so bit for
     bit."""
     if torch.cuda.device_count() < 4:
         pytest.skip("needs four GPUs")
-    from test_sglang import _plan
     from test_spec import _with_mtp
     from p2p.engine import Model, speculative
-    path, plan = _with_mtp(), _plan(groups)
+    path, plan = _with_mtp(), {"groups": groups}
     json.dump(plan, open(f"{tmp_path}/plan.json", "w"))
     torch.save(list(range(0, 100000, 2)), f"{tmp_path}/map.pt")          # half the vocabulary to draft over
     rng = random.Random(0)
-    windows = [[rng.randrange(1000, 100000) for _ in range(64)] for _ in range(8)]
     prompts = [[rng.randrange(1000, 20000) for _ in range(8 + 5 * i)] for i in range(4)]
     params = [{"temperature": 0, "max_new_tokens": 12 + 4 * i, "ignore_eos": True} for i in range(4)]
     args = dict(tp=1, batch=4, max_total_tokens=8192, skip_server_warmup=True, dtype="bfloat16",
@@ -771,9 +655,6 @@ def test_streamed_passes_give_one_gpus_tokens(tmp_path, groups, spread, split):
         with mock.patch.dict(os.environ, patch):
             m = Model(path, **(args | extra))
             try:
-                if name == "one":
-                    m.calibrate(windows, f"{tmp_path}/calib.pt")
-                m.rpc("p2p_load_calibration", path=f"{tmp_path}/calib.pt")
                 m.rpc("p2p_plan", plan=plan)
                 ids[name] = [m.engine.generate(input_ids=[x], sampling_params=y)[0]["output_ids"]
                              for x, y in zip(prompts, params)]
@@ -806,8 +687,7 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
     with a rank taking the head's outputs from another, which passes them on (RELAY). With prompts going round whole
     outside SGLang's loop (P2P_PP_OVERTAKE, 3 at once, so some wait for a slot and slots are used again): one GPU's
     tokens, each request going straight into decode with its first token sampled once its prompt was back, streamed, its
-    prefill a copy of what each rank made of its prompt; the replica's rank making the copied layer's K/V or state for
-    each prompt itself (made), or taking it sent (sent, or by bytes). In pieces as one tensor, rounded, several prompts'
+    prefill a copy of what each rank made of its prompt. In pieces as one tensor, rounded, several prompts'
     pieces a forward (OOB_BATCH), and a first piece of 4 rows then 16s over the coded network: all there. Passes of
     four requests each (SGLang's microbatches of 4), streamed with the early stop and without, and of 4 rows a request:
     a piece of four rounds otherwise than their whole pass, so tokens may part from the same passes run whole; they
@@ -818,14 +698,12 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
     if torch.cuda.device_count() < 4:
         pytest.skip("needs four GPUs")
     import asyncio
-    from test_sglang import _plan
     from test_spec import _with_mtp
     from p2p import net
     from p2p.engine import Model, speculative
-    path, plan = _with_mtp(), _plan(GROUPS)
+    path, plan = _with_mtp(), {"groups": GROUPS}
     json.dump(plan, open(f"{tmp_path}/plan.json", "w"))
     rng = random.Random(0)
-    windows = [[rng.randrange(1000, 100000) for _ in range(64)] for _ in range(8)]
     prompts = [[rng.randrange(1000, 20000) for _ in range(8 + 5 * i)] for i in range(8)]
     params = [{"temperature": 0, "max_new_tokens": 12 + 4 * i, "ignore_eos": True} for i in range(8)]
     long = {"temperature": 0, "max_new_tokens": 96, "ignore_eos": True}
@@ -848,7 +726,7 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
                                ("fewer", routed, env | eight | {"P2P_PP_EARLY": "0", "P2P_PP_ROWS": "4"}),
                                ("coded", routed, env | eight | net.env()),
                                ("relayed", routed, env | eight | _const(NEAR=0, RELAY=1)),
-                               ("overtaken", routed, env | {"P2P_PP_EARLY": "0"} | taken(PROMPT_STATE="sent")),
+                               ("overtaken", routed, env | {"P2P_PP_EARLY": "0"} | taken()),
                                ("overtaken eight", routed, env | eight | coded | taken(HOLD_ALL=True)),
                                ("overtaken pieces", routed, env | eight | summed | taken(PROMPT_PIECE=(16,), OOB_BATCH=16)),
                                ("overtaken small first", routed, env | eight | coded | summed
@@ -857,7 +735,7 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
                                ("groups", grouped, env), ("groups late", grouped, env | {"P2P_PP_EARLY": "0"}),
                                ("groups fewer", grouped, env | {"P2P_PP_EARLY": "0", "P2P_PP_ROWS": "4"}),
                                ("groups sized", grouped, env | {"P2P_PP_ROWS": "4"}),     # learned: stops early
-                               ("overtaken own", paired, env | eight | {"P2P_PP_PAIR": "own"} | taken(PROMPT_STATE="made")),
+                               ("overtaken own", paired, env | eight | {"P2P_PP_PAIR": "own"} | taken()),
                                ("overtaken join", paired, env | eight | {"P2P_PP_PAIR": "join"} | taken()),
                                ("overtaken kept", routed, env | {"P2P_PP_EARLY": "0", "P2P_PP_PREFIX": "8"}
                                 | taken(PREFIX_TOKENS=512, PREFIX_BACK=2, PREFIX_MIN=1)),
@@ -866,9 +744,6 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
         with mock.patch.dict(os.environ, patch):
             m = Model(path, **args, **extra)
             try:
-                if name == "one":
-                    m.calibrate(windows, f"{tmp_path}/calib.pt")
-                m.rpc("p2p_load_calibration", path=f"{tmp_path}/calib.pt")
                 m.rpc("p2p_plan", plan=plan)
                 tokens = lambda outs: [o["output_ids"] for o in outs]
                 if name == "one":
@@ -895,8 +770,7 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
                 relayed[name] = each[0]["pieces"].get("relayed", 0)
                 late[name] = [e["pieces"].get("late", 0) for e in each]
                 oob[name] = [tuple(e["pieces"].get(k, 0) for k in ("oob_sent", "oob_runs", "oob_copied", "oob_admitted",
-                                                                   "oob_prefills", "oob_batches", "oob_made",
-                                                                   "oob_stated")) for e in each]
+                                                                   "oob_prefills", "oob_batches")) for e in each]
                 if name in shown:
                     shown[name] = tuple(pieces.get(k, 0) for k in ("oob_firsts", "shown", "own", "composed"))
                 held[name] = pieces.get("held", 0), pieces.get("passes", 0), pieces.get("trees", 0), head["learned"], \
@@ -933,9 +807,8 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
     # prompts went round outside SGLang's loop: the head sent each request's (but the first's, which went in the loop),
     # every rank ran each, and each prefill copied it (ranks) or ran on its rows come back (the head); none otherwise
     print(f"prompts round outside the loop (sent, pieces run, prefills copied, let in, prefills on rows come back, "
-          f"forwards, made, states taken) per rank: {oob}")
-    made = [k for k in oob if k.startswith("overtaken")]
-    for name in made:                                               # the eight (counted before the later two)
+          f"forwards) per rank: {oob}")
+    for name in [k for k in oob if k.startswith("overtaken")]:                                               # the eight (counted before the later two)
         *ranks, (sent, _, _, admitted, prefills, *_) = oob[name]
         assert sent == admitted == 8, (name, oob[name])
         assert prefills == 8 or name == "overtaken join" and 4 <= prefills < 8, (name, oob[name])   # two in one's prefill
@@ -943,14 +816,6 @@ def test_requests_at_once_keep_their_tokens(tmp_path):
     for name in ("overtaken pieces", "overtaken small first"):      # several prompts' pieces a forward on some rank
         assert any(r[5] < r[1] for r in oob[name][:3]), (name, oob[name])
     assert all(r[5] == r[1] for r in oob["overtaken eight"][:3]), oob["overtaken eight"]
-    # the replica's rank (1), and no other, took in the K/V or state of the layer it copies: made from every piece's
-    # input (made), sent for every prompt (sent), or by bytes (auto: the state, ~9 KB, is fewer bytes than a prompt's
-    # input, 1 KB a token, past ~10 tokens: the 8-token prompt made, the others sent)
-    for name in made:
-        mode = {"overtaken": "sent", "overtaken own": "made"}.get(name, "auto")
-        took = [r[6] == r[1] and not r[7] if mode == "made" else r[7] == 8 and not r[6] if mode == "sent"
-                else bool(r[6] and r[7]) for r in oob[name][:3]]
-        assert took == [False, True, False], (name, mode, oob[name])
     assert not any(map(any, oob["whole"])), oob["whole"]
     # streamed: each request's first token went out ahead, and later ones as the head verified them; with two a
     # microbatch, requests had one each (own) or joined another's (join: their first passes composed)

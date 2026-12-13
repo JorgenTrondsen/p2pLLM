@@ -28,7 +28,6 @@ RECEIVER = None            # the entry stage's request receiver, once its loop r
 ROUND = None               # set by p2p.route: fn(reqs, read), on a round's requests as a stage takes them in, and on
                            # the entry stage as it reads them too (read), perhaps rounds ahead
 WARM = False               # whether its pipeline-group links exist
-HANDOFF = None             # set by p2p.route: fn(boundary, forward_batch), the boundary a stage restores its input at
 ALIGN = 256                # bytes, as CUDA allocations are: every tensor in a fused buffer is a view that kernels accept
 RECEIVED = None            # the last message receive took, as it came: (its sizes, its buffer)
 LINKS = None               # set by p2p.route: opens the other links its messages take, after the entry stage's (_warm)
@@ -68,8 +67,6 @@ def _written(original, boundary, tensors, forward_batch, **kwargs):
     SGLang takes that only from layers that declare it."""
     if "residual" not in tensors.tensors:
         kwargs["allow_missing_residual"] = True
-    if HANDOFF is not None:
-        boundary = HANDOFF(boundary, forward_batch)
     return original(boundary, tensors, forward_batch, **kwargs)
 
 

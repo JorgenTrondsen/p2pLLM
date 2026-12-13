@@ -1,16 +1,15 @@
-"""A plan's steps across pipeline ranks: every member of a spread step on a rank of its own, all running at once.
+"""A plan's steps across pipeline ranks: every member of a spread step on a rank of its own, all running at once; a
+step not spread runs whole on one rank, its members in parallel there (p2p.plugin). A member is a layer, or in a plan
+of blocks (p2p scan --block) a block of consecutive layers run in sequence, which is then also every other node.
 
-A spread step costs one hop: each rank sends its part to every rank of the next step, which sums them (p2p.replica).
-The last rank is the head: it embeds each pass's tokens for the first step, takes requests in, and sends them and each
-pass's outputs to every rank, so a pass starts and ends there. A last member's rank holds the layer it copies only as
-its replica (p2p.prepare), and makes that layer's K/V or state for each pass itself from the same input (twin). A
-verify pass goes in pieces, received ahead, each run as it comes; the head stops once the pass is settled, and sends
+A spread step costs one hop: each member's rank reads the step's input and sends its part to every rank of the next
+step, which sums them. The last rank is the head: it embeds each pass's tokens for the first step, takes requests in,
+and sends them and each pass's outputs to every rank, so a pass starts and ends there. A verify pass goes in pieces, received ahead, each run as it comes; the head stops once the pass is settled, and sends
 each request's next tree as it drafts it, batching held drafts when busy. Requests have passes of their own in SGLang's
 microbatches, alone or in pairs by load. New prompts go round outside SGLang's loop (p2p.prompts).
 
     P2P_PP_SPREAD       the groups to spread, by first layer ("0", "0,10"), or "all" but the last step
-    P2P_PP_PLAN         the plan; P2P_PP_SPLIT: layers where a run of whole steps is cut; P2P_PP_REPLICAS: its replicas
-                        (P2P_PP_REPLICA_FORM=dense: expanded, a check; P2P_PP_CALIB: sums for pruned groups run whole)
+    P2P_PP_PLAN         the plan; P2P_PP_SPLIT: layers where a run of whole steps is cut
     P2P_PP_STREAM       a verify pass's pieces in tokens ("1,1,2", the last repeated; 0: whole)
     P2P_PP_ROWS         the rows a pass verifies a request on average, each request's by its draft's value (unset: all)
     P2P_PP_MICROBATCHES SGLang's loop slots (2): as many as passes on the ring at once
@@ -27,8 +26,6 @@ import ast
 import collections
 import contextlib
 import copy as _copy
-import ctypes
-import dataclasses
 import faulthandler
 import functools
 import inspect
@@ -38,7 +35,6 @@ import math
 import os
 import signal
 import time
-import traceback
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -87,15 +83,24 @@ class Rank(NamedTuple):
     first: int               # the steps it runs: first..last
     last: int
     member: "int | None"     # its member of a spread step, or None if it runs its steps whole
-    prefill: int             # the layer its prefill starts from: a last member doesn't run the layer it copies
+
+
+def _members(group: list) -> list:
+    return [m if isinstance(m, list) else [m] for m in group]
 
 
 def steps(groups: list, num_layers: int) -> list:
-    """The plan's steps in order: its groups, and every other layer alone."""
-    starts, out, i = {g[0]: g for g in groups}, [], 0
+    """The plan's steps in order, each its members' layers: its groups, and every other node alone. A node is a layer,
+    or in a plan of blocks (p2p scan --block) a block of as many consecutive layers, as the scan lays them out."""
+    groups = [_members(g) for g in groups]
+    size = len(groups[0][0]) if groups else 1
+    nodes = [list(range(i, min(i + size, num_layers))) for i in range(0, num_layers, size)]
+    if any(m not in nodes for g in groups for m in g):
+        raise ValueError(f"every member must be a node of {size} layers as the scan lays them out: {groups}")
+    starts, out, i = {g[0][0]: g for g in groups}, [], 0
     while i < num_layers:
-        out.append(list(starts.get(i, [i])))
-        i += len(out[-1])
+        out.append(starts.get(i, [nodes[i // size]]))
+        i = out[-1][-1][-1] + 1
     return out
 
 
@@ -103,7 +108,7 @@ def layout(groups: list, spread: str, num_layers: int, split: str = "") -> list:
     """The ranks in pipeline order. spread: "all", or the groups' first layers, comma separated; split: the layers
     where a run of whole steps is cut onto another rank."""
     s = steps(groups, num_layers)
-    firsts = [step[0] for step in s]
+    firsts = [step[0][0] for step in s]
     wanted = set(range(len(s) - 1)) if spread == "all" else {firsts.index(int(x)) for x in spread.split(",")}
     cuts = {int(x) for x in split.split(",") if x}
     if len(s) - 1 in wanted:
@@ -114,21 +119,21 @@ def layout(groups: list, spread: str, num_layers: int, split: str = "") -> list:
 
     def flush():
         if run:
-            ranks.append(Rank(s[run[0]][0], s[run[-1]][-1] + 1, run[0], run[-1], None, s[run[0]][0]))
+            ranks.append(Rank(s[run[0]][0][0], s[run[-1]][-1][-1] + 1, run[0], run[-1], None))
             run.clear()
     for j, step in enumerate(s):
-        if step[0] in cuts:
+        if step[0][0] in cuts:
             flush()
         if j not in wanted:
             run.append(j)
             continue
         flush()
-        if len(step) == 1:                  # a single layer spread is a rank of its own
+        if len(step) == 1:                  # a node spread alone is a rank of its own
             run.append(j)
             flush()
             continue
-        for k, layer in enumerate(step):
-            ranks.append(Rank(step[-2] if k == len(step) - 1 else layer, layer + 1, j, j, k, layer))
+        for k, node in enumerate(step):
+            ranks.append(Rank(node[0], node[-1] + 1, j, j, k))
     flush()
     return ranks
 
@@ -139,34 +144,17 @@ def sources(ranks: list, i: int, stepwise: bool) -> list:
     r = ranks[i]
     if stepwise:
         return _of_step(ranks, r.first - 1) if r.first else [len(ranks) - 1]
-    return [k for k, x in enumerate(ranks) if x.end == r.prefill] if r.prefill else [len(ranks) - 1]
+    return [k for k, x in enumerate(ranks) if x.end == r.start] if r.start else [len(ranks) - 1]
 
 
 def targets(ranks: list, i: int, stepwise: bool) -> list:
-    """The ranks rank i sends its output to; on passes the next step's, the replica's rank first (it runs two layers,
-    so the step waits for one copy on each link, not all of them)."""
+    """The ranks rank i sends its output to: on passes the next step's."""
     r = ranks[i]
-    slowest_first = lambda ks: sorted(ks, key=lambda k: not _copies(ranks[k]))
     if i == len(ranks) - 1:                 # the head embeds the next pass's tokens for the first step
-        return slowest_first(_of_step(ranks, 0)) if stepwise else [k for k, x in enumerate(ranks) if x.prefill == 0]
+        return _of_step(ranks, 0) if stepwise else [k for k, x in enumerate(ranks) if x.start == 0]
     if stepwise:
-        return slowest_first(_of_step(ranks, r.last + 1))
-    return [k for k, x in enumerate(ranks) if x.prefill == r.end]
-
-
-def _copies(r: Rank) -> bool:
-    """Whether a rank holds a replica beside its own layer: the last member of a spread step."""
-    return r.member is not None and r.end - r.start > 1
-
-
-def partners(ranks: list, i: int) -> tuple:
-    """(the rank rank i sends the copied layer's updates to, the rank it takes them from); None where none: the
-    copied layer's rank and the last member's rank of a spread group."""
-    r = ranks[i]
-    if r.member is None:
-        return None, None
-    peers = [k for k, x in enumerate(ranks) if x.member is not None and x.first == r.first]
-    return (peers[-1] if i == peers[-2] else None), (peers[-2] if i == peers[-1] else None)
+        return _of_step(ranks, r.last + 1)
+    return [k for k, x in enumerate(ranks) if x.start == r.end]
 
 
 def _of_step(ranks: list, j: int) -> list:
@@ -223,8 +211,8 @@ class _State:
     piecing = deferred = False      # a piece's set-up is made; the head's whole-pass set-up deferred (_deferred)
     compiled, compiles, trimmed = set(), 0, set()       # request counts compiled for (_compiled); first passes run
     verifying = warming = False     # a streamed verify (or its commit) runs; _compiled runs its lengths
-    warmed = {}               # the Triton kernels _compiled compiled: their specializations (_late_compiles)
-    pieces = collections.Counter()  # what ran here, which tests check (p2p_held)
+    warmed = {}               # the Triton kernels _compiled compiled: their specializations (diag.late_compiles)
+    pieces = collections.Counter()  # what ran here, which tests check (diag.p2p_held)
     # The head's drafting.
     result = None             # this pass's batch and verify result, which its next tree's output is made from
     early_out = False         # this pass's output left with its next tree's rows (_prepared)
@@ -235,24 +223,14 @@ class _State:
     held, hold, drafter, batched = [], None, None, None     # held drafts (_held), their limit (_hold_limit)
     shown = collections.deque()     # verified passes' tokens on their way to the CPU (_shown)
     left, trips = {}, collections.deque(maxlen=64)      # when each pass left, and the last ring trips (ms)
-    # The copied layer and its replica.
-    feeds = fed = None        # partners(): the rank this one sends updates to, the one it takes them from
-    copied = layer = None     # the copied layer (id and module) on both of those ranks
-    taken = {}                # the copied layer's rank: what this prefill's update holds so far
-    discard = False           # a piece but the last runs: the copied layer's calls aren't kept
-    post = feed = None        # the streams prefills' updates are sent from (_feed) and taken on (_drain)
-    pending = collections.deque()   # the replica's rank: [the pass, its forward's end, its update or None] to apply
-    staged = {}               # the replica's rank: the copied layer's input projections, on the CPU (replica.staged)
-    found = [{}, set()]       # both ranks: the blocks its first write comes from, and the kinds of pass seen
-    twin, twin_bytes, made = None, 0, None      # the copy with those blocks exact, their bytes, this pass's update
-    updates = {"sent": 0, "made": 0}
+    # Linear attention's verify scratch.
     scratch, scratch_rows = False, None     # SGLang's pipelined verify scratch; the requests it holds here
     one, shared = True, False  # not the head: a request's rows, a request at a time, shared by all linear layers
-    committing = None         # while a pass of several requests commits so (_commit): (its requests, its calls)
+    committing = None         # while a pass of several requests commits so (linear._commit): (its requests, its calls)
     calls, wrote = {}, {}     # per pass: its linear calls to run again (_replayed); what last wrote each scratch
     replaying = False
     # Building and memory.
-    building, on_cpu, loaded, stages, prepared = False, set(), None, [], None     # the copied layer built on the CPU
+    loaded, stages = None, []     # GPU memory after loading, and by stage (diag.p2p_held)
     model_forward = None      # the target model's forward, unwrapped (_after_input)
     idle_freed, workspace_sized = 0, None   # FlashInfer's buffers given back, or its workspace cut (_loop)
 
@@ -313,7 +291,7 @@ def install() -> None:
     from sglang.srt.environ import envs
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    from p2p import prompts
+    from p2p import diag, linear, prompts
     env = os.environ.get
     S.spread, S.groups = env("P2P_PP_SPREAD"), json.load(open(env("P2P_PP_PLAN")))["groups"]
     S.split, S.early = env("P2P_PP_SPLIT", ""), env("P2P_PP_EARLY", "1") != "0"
@@ -327,7 +305,7 @@ def install() -> None:
     os.environ.setdefault("SGLANG_PP_COMM_OVERLAP", "1")    # inputs on a stream of their own: the GPU waits for each
     faulthandler.register(signal.SIGUSR2, all_threads=True)  # kill -USR2 <pid>: each thread's Python stack, to stderr
     _check_tcp()
-    _late_compiles()
+    diag.late_compiles()
 
     def indices(original, num_layers, pp_rank, pp_size):
         if pp_size == 1:                    # a drafter's own pipeline group holds all its layers
@@ -337,7 +315,7 @@ def install() -> None:
             f"{len(S.ranks)} pipeline ranks, not {pp_size}"
         head = pp_size - 1                  # it sends outputs and requests at once to the ranks it sends inputs to,
         pp.URGENT = set(targets(S.ranks, head, True)) | set(targets(S.ranks, head, False))
-        pp.ORDER = sorted(range(head), key=lambda r: (r not in pp.URGENT, S.ranks[r].first, not _copies(S.ranks[r]), r))
+        pp.ORDER = sorted(range(head), key=lambda r: (r not in pp.URGENT, S.ranks[r].first, r))
         pp.NEAR = frozenset(r for r in range(head) if S.ranks[r].first <= NEAR)    # right behind a pass's first rows
         S.parent = _parents(S.ranks, pp.URGENT | pp.NEAR, RELAY)
         pp.LINKS = _links if S.parent or S.overtake else None
@@ -348,8 +326,8 @@ def install() -> None:
     # straight from the head here, so one request's pass needn't wait for another's to end.
     import sglang.srt.managers.scheduler_pp_mixin as loop
     loop._pp_exchange_outputs_before_forward = lambda **kw: kw["async_batch_depth"] > 0
-    pp.ENTRY, pp.HANDOFF = -1, _handoff     # the head: a pass's tokens start and end there
-    Scheduler.p2p_held = p2p_held
+    pp.ENTRY = -1                           # the head: a pass's tokens start and end there
+    Scheduler.p2p_held = diag.p2p_held
     on = lambda path, fn: HookRegistry.register("sglang.srt." + path, fn, HookType.AROUND)
     mixin, spec = "managers.scheduler_pp_mixin.SchedulerPPMixin.", "speculative.eagle_worker_v2."
     for name, fn in (("_pp_send_dict_to_next_stage", _send), ("_pp_recv_typed_dict", _recv),
@@ -362,20 +340,10 @@ def install() -> None:
     on("layers.attention.hybrid_linear_attn_backend.HybridLinearAttnBackend.init_forward_metadata", _linear_set_up)
     on("layers.attention.flashinfer_backend.FlashInferAttnBackend.init_forward_metadata", _deferred)
     on("model_executor.model_runner.ModelRunner.forward", _forward)
-    on("layers.radix_linear_attention.RadixLinearAttention.forward", _linear)
-    on("speculative.spec_utils.commit_mamba_states_after_verify", _commit)
-    on("layers.attention.hybrid_linear_attn_backend.HybridLinearAttnBackend.update_mamba_state_after_mtp_verify",
-       _state_committed)
+    linear.install(on)
     on("mem_cache.memory_pool.MHATokenToKVPool._init_kv_copy_and_warmup", _kv_move)
-    if S.scratch:
-        on("mem_cache.memory_pool.MambaPool.__init__", _scratch_pool)
-        on("mem_cache.kv_cache_configurator.KVCacheConfigurator._handle_max_mamba_cache", _scratch_budget)
     on("model_loader.loader.DefaultModelLoader.load_model", _construct)
     on("model_loader.loader.DefaultModelLoader.load_weights_and_postprocess", _load)
-    on("utils.common.make_layers", _built)
-    on("layers.quantization.unquant.UnquantizedLinearMethod.create_weights", _on_cpu)
-    on("layers.quantization.unquant.UnquantizedFusedMoEMethod.create_weights", _on_cpu)
-    on("model_loader.loader.device_loading_context", _post_load)
     if S.stream:                            # a tree leaves the head when it is drafted
         for name, fn in (("EAGLEWorkerV2.verify", _verified), ("EAGLEWorkerV2.forward_batch_generation", _generated),
                          ("EagleDraftWorker.draft_forward", _chain_drafted), ("EagleDraftWorker.draft", _held)):
@@ -399,8 +367,8 @@ def patch_indices(fn) -> None:
 
 
 def patch_stage() -> None:
-    """The pipeline group's is_first_rank and is_last_rank answer S.pretend while a model is built (_construct,
-    p2p.prepare), so SGLang builds and loads what such a stage holds: its embedding, its head."""
+    """The pipeline group's is_first_rank and is_last_rank answer S.pretend while a model is built (_construct), so
+    SGLang builds and loads what such a stage holds: its embedding, its head."""
     from sglang.srt.distributed.parallel_state import GroupCoordinator, get_pp_group
     if getattr(GroupCoordinator, "_p2p_stage", False):
         return
@@ -447,9 +415,7 @@ def _loop(original, scheduler):
             S.idle_freed = _idle_flashinfer(runner.attn_backend)
         else:
             S.workspace_sized = _sized_workspace(runner)
-    plan = json.load(open(os.environ["P2P_PP_PLAN"]))
-    sums = torch.load(os.environ["P2P_PP_CALIB"]) if os.environ.get("P2P_PP_CALIB") else {}
-    install_plan(scheduler, plugin._layers(scheduler), plan if plan.get("keep") else None, sums)
+    install_plan(scheduler, plugin._layers(scheduler), json.load(open(os.environ["P2P_PP_PLAN"])))
     if S.overtake:
         prompts.reserve(scheduler)
 
@@ -544,15 +510,8 @@ def _send(original, scheduler, tensor_dict, async_send=True, msg_type="default",
 
 
 def _proxied(scheduler) -> None:
-    """After a pass's output has gone: the end of its forward, which its result waits for (_prepped); the copied
-    layer's rank sends a prefill's update (_feed), the replica's rank queues a pass's own (_made) or the sent one."""
-    ended = S.ends[_rids(scheduler)] = scheduler.forward_stream.record_event()
-    if S.planned:
-        _feed(scheduler)
-        if S.fed is not None:
-            assert S.made is not None or not _passes(scheduler.cur_batch_for_debug), "a pass's update wasn't made"
-            S.pending.append([_rids(scheduler), ended, S.made])
-            S.made = None
+    """After a pass's output has gone: the end of its forward, which its result waits for (_prepped)."""
+    S.ends[_rids(scheduler)] = scheduler.forward_stream.record_event()
 
 
 def _prepped(original, scheduler, batch, metadata, outputs):
@@ -606,7 +565,7 @@ def _parts(tensors: dict) -> dict:
 
 
 def _summed(parts: list, dtype) -> dict:
-    """One step input from its members' parts, added in float32 in member order as replica.py adds them."""
+    """One step input from its members' parts, added in float32 in member order as p2p.plugin adds them."""
     total = parts[0]["hidden_states"].to(torch.float32, copy=True)
     for p in parts[1:]:
         total += p["hidden_states"]
@@ -628,7 +587,6 @@ def _recv(original, scheduler, expected_kind="default", all_gather_group=None):
     if expected_kind == "proxy":
         if S.overtake and prompts.batch(scheduler):
             return prompts.input(scheduler)
-        _drain(scheduler, _rids(scheduler))     # this request's updates sent before its pass's input come first
         srcs = _composed(scheduler)
         if srcs is not None and sources(S.ranks, me, True) == [head]:
             return _composed_rows(scheduler, srcs)
@@ -769,10 +727,8 @@ def _rest_in(group, src: int, d: dict) -> None:
 
 def _processed(original, scheduler, batch, result):
     """After a pass's result: a request that ended leaves a pass sent ahead that never runs, whose other requests' rows
-    their next pass takes (_composed); the first step's ranks take it off the head's link at once. The replica's updates
-    of these requests are applied first, as their memory may be let go."""
+    their next pass takes (_composed); the first step's ranks take it off the head's link at once."""
     from p2p import prompts
-    _drain(scheduler, tuple(r.rid for r in batch.reqs))
     out = original(scheduler, batch, result)
     if S.overtake and scheduler.pp_group.is_last_rank:
         prompts.settle(batch)
@@ -1085,7 +1041,7 @@ def _in_pieces(model, original, named: dict, incoming) -> object:
     """The target model's forward on a streamed pass, on its rows as they come: each run on every request's rows up to
     a piece's end (a tree's first rows are a tree), linear attention's state put back after it unless it is the pass. A
     rank runs each piece once it has come (behind: all those come at once) and sends its new rows on at once; its last
-    run is the pass, the only one whose calls feed the replica's updates. The head, on a greedy verify, follows the
+    run is the pass. The head, on a greedy verify, follows the
     model's choices (p2p.stream.settled): once every request's branch ends, that run is the pass, its other rows zero
     and their links cut; pieces not waited for stay queued (S.trailing)."""
     from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -1131,7 +1087,7 @@ def _in_pieces(model, original, named: dict, incoming) -> object:
                 for w in works[i]:
                     w.wait()
             _sum_piece(incoming, bounds[i - 1] if i else 0, bounds[i], runner.dtype)
-        done, S.discard = m + 1, not (head or last)     # the replica's updates: the pass's calls only
+        done = m + 1
         with contextlib.ExitStack() as undo:
             if not last:
                 undo.enter_context(family.restored_state(*layers, verify=True))
@@ -1144,7 +1100,6 @@ def _in_pieces(model, original, named: dict, incoming) -> object:
                     undo.pop_all()          # the settling run's state stays
                     break
                 want = max(w for at, w in settles if at is None)
-        S.discard = False
         if head:
             continue
         rows, start = _one_tensor(out.tensors, me), bounds[k - 1] if k else 0
@@ -1387,46 +1342,15 @@ def _compiled(original, named: dict, fb, backends: list, whole: list, layers, ro
             _set_up(runner, backends, fb, end, ("compile", end), cut[i] if end < n else None)
         for b, x in zip(backends, metadata):
             b.forward_metadata = x
-        S.discard = S.warming = True        # no update for the replica from these; their compiles aren't late
+        S.warming = True                    # their compiles aren't late
         try:
             with family.restored_state(*layers, verify=True):
                 _run(original, named, sub, {key: t.new_zeros(reqs * end, *t.shape[1:]) for key, t in rows.items()
                                             if torch.is_tensor(t)})
         finally:
-            S.discard = S.warming = False
+            S.warming = False
     for b, x in zip(backends, whole or []):
         b.forward_metadata = x
-
-
-def _late_compiles() -> None:
-    """Counts and logs the Triton kernels a streamed verify or its commit compiles past _compiled, of those it compiled
-    (S.pieces["late"]: every rank waits for each while serving, up to 30 s on Qwen3.8)."""
-    try:
-        import triton.knobs as knobs
-    except ImportError:
-        return
-    before = knobs.runtime.jit_cache_hook
-
-    def spec(c: dict) -> dict:              # a specialization: its constants, and its arguments' attributes
-        attrs = (c.get("configs") or [{}])[0]
-        return {f"c{k}": str(v) for k, v in c["constants"].items()} | \
-            ({f"a{k}": str(v) for k, v in attrs.items()} if isinstance(attrs, dict) else {})
-
-    def hook(**kwargs):
-        name = kwargs["fn"].name
-        if S.warming:
-            S.warmed.setdefault(name, []).append(spec(kwargs["compile"]))
-        elif S.verifying and name in S.warmed:
-            S.pieces["late"] += 1
-            s = spec(kwargs["compile"])
-            apart = lambda w: {k: (w.get(k), s.get(k)) for k in {*w, *s} if w.get(k) != s.get(k)}
-            at = [f"{f.name}:{f.lineno}" for f in traceback.extract_stack() if f"{os.sep}p2p{os.sep}" in f.filename]
-            logging.getLogger(__name__).warning(
-                f"p2p: Triton kernel {name} compiled for a streamed verify past its warm-up, at "
-                f"{' <- '.join(reversed(at[-8:]))}; apart from the nearest it compiled (warmed, now): "
-                f"{str(min(map(apart, S.warmed[name]), key=len))[:1500]}")
-        return before(**kwargs) if before else None
-    knobs.runtime.jit_cache_hook = hook
 
 
 def _whole_in_pieces_out(original, named: dict, fb) -> object:
@@ -2005,245 +1929,7 @@ def _leaves(out, topk: int, copy: bool):
     return (parents, index, drafts, *rest)
 
 
-# The copied layer's K/V or linear-attention state for its replica: a prefill's sent from its rank (_feed); a pass's
-# made on the replica's rank from the same input, by the copy with the state's rows of the copied layer (_made).
-
-def _made(me, h, named: dict) -> None:
-    """The replica's rank, on a pass: the copied layer's update for it (its K/V writes, or its linear call's inputs) as
-    that layer makes it: the twin runs up to its first write, kept for _drain to apply instead (replica.first_write)."""
-    from p2p import replica
-    if not S.staged:
-        raise NotImplementedError(f"layer {S.copied}: no column-parallel projection beside its attention module, so "
-                                  "the replica's rank can't make its K/V or linear-attention state")
-    fb = named["forward_batch"]
-    if replica.probed(S.found, me, lambda: replica._run(me, h, named), fb):
-        S.twin = None
-    if S.twin is None:
-        S.twin, S.twin_bytes = replica.twin(me, S.staged, S.found[0])
-    S.made = {"__msg_type__": "update", **replica.first_write(lambda: replica._run(S.twin, h, named), S.twin, fb)}
-    S.updates["made"] += 1
-
-
-def _feed(scheduler) -> None:
-    """The copied layer's rank, after a prefill: its K/V or state to the replica's rank, on a stream of its own, not
-    among the works the scheduler waits on: a large update completes only once the replica's rank drains it, and
-    that rank may be waiting on this one (a deadlock on Qwen3.8)."""
-    if S.feeds is None or _passes(scheduler.cur_batch_for_debug):     # a pass's the replica's rank makes (_made)
-        return
-    made = torch.cuda.current_stream()
-    made.wait_stream(scheduler.forward_stream)      # a prefill's state is read from the pool here, after it
-    taken, S.taken = S.taken, {}
-    if "slots" in taken:
-        slots, cache = taken["slots"], scheduler.tp_worker.model_runner.req_to_token_pool.mamba2_layer_cache(S.copied)
-        update = {"kind": "state", "slots": slots, "temporal": cache.temporal[slots],
-                  **{f"conv{i}": c[slots] for i, c in enumerate(cache.conv)}}
-    else:
-        assert taken.get("kv"), f"layer {S.copied} wrote no K/V through its pool's set_kv_buffer (a fused writer?)"
-        update = {"kind": "kv", "calls": len(taken["kv"]),
-                  **{f"{j}:{k}": v for j, call in enumerate(taken["kv"]) for k, v in call.items()}}
-    S.post = S.post or torch.cuda.Stream()
-    S.post.wait_stream(made)
-    with torch.cuda.stream(S.post):
-        pp.keep(scheduler.pp_group.send_tensor_dict({"__msg_type__": "update", **update}, dst=S.feeds,
-                                                    all_gather_group=scheduler.attn_tp_group, async_send=True))
-    S.updates["sent"] += 1
-
-
-def _kv_written(original, layer, loc, cache_k, cache_v, *args, **kwargs):
-    """The copied layer's rank: its pool's set_kv_buffer, keeping what that layer writes in a prefill (_feed)."""
-    from p2p import prompts
-    if S.planned and not S.discard and layer.layer_id == S.copied and S.feeds is not None \
-            and not prompts.P.forward and not _passes(S.scheduler.cur_batch_for_debug):
-        from p2p import replica
-        S.taken.setdefault("kv", []).append(replica.kv_call(layer, loc, cache_k, cache_v, args, kwargs, clone=True))
-    return original(layer, loc, cache_k, cache_v, *args, **kwargs)
-
-
-def _drain(scheduler, rids=None) -> None:
-    """Apply the copied layer's updates so far, in order, up to the last of a pass of rids (None: all): a pass's made
-    here (_made), a prefill's received from the copied layer's rank on a stream of its own."""
-    if not (S.planned and S.fed is not None and S.pending):
-        return
-    n = len(S.pending) if rids is None else max((i + 1 for i, (r, *_) in enumerate(S.pending) if r == rids), default=0)
-    current = scheduler.device_module.current_stream()
-    for _ in range(n):
-        of, ended, d, *ahead = S.pending.popleft()
-        if d is None or ahead:              # from the copied layer's rank
-            if d is None:
-                S.feed = S.feed or torch.cuda.Stream()
-                with torch.cuda.stream(S.feed):
-                    d = _take(scheduler.pp_group, S.fed, "update")
-            current.wait_stream(S.feed)
-            current.wait_stream(scheduler.pp_comm_stream)   # or it came while a prefill's input was read (_take)
-        current.wait_event(ended)           # that pass is done with the replica's K/V and state here
-        for t in d.values():
-            for t in t if isinstance(t, (tuple, list)) else (t,):
-                if torch.is_tensor(t) and t.is_cuda:
-                    t.record_stream(current)
-        _apply(scheduler, d, of)
-    if n:
-        scheduler.forward_stream.wait_stream(current)   # and the next pass sees them
-
-
-def _apply(scheduler, d: dict, rids: tuple) -> None:
-    runner = scheduler.tp_worker.model_runner
-    if d["kind"] == "kv":
-        from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-        for j in range(d["calls"]):
-            c = {k.split(":", 1)[1]: v for k, v in d.items() if k.startswith(f"{j}:")}
-            loc = KVWriteLoc(c["loc"], c["swa_loc"], c["full_loc"], physical=c["physical"]) if c["wrapped"] \
-                else c["loc"]
-            layer = next(m for m in S.layer.modules() if getattr(m, "layer_id", None) == c["layer"] and
-                         hasattr(m, "tp_k_head_num"))      # the copy's RadixAttention: the same layer, pruned
-            runner.token_to_kv_pool.set_kv_buffer(layer, loc, c["k"], c["v"], *(c[f"arg{i}"] for i in range(c["args"])),
-                                                  **{k: c[f"kw:{k}"] for k in c["keys"]})
-    elif d["kind"] == "state":
-        cache = runner.req_to_token_pool.mamba2_layer_cache(S.copied)
-        for i, c in enumerate(cache.conv):
-            c[d["slots"]] = d[f"conv{i}"]
-        cache.temporal[d["slots"]] = d["temporal"]
-    else:                   # the replica's own call of that pass, on the copied layer's inputs (_made)
-        call = S.calls.get(rids, {}).get(S.copied)
-        if call is None:                    # a pass whose requests went on without its commit (_commit)
-            return
-        call = call[:4] + (tuple(d[f"arg{i}"] for i in range(d["args"])), {k: d[f"kw:{k}"] for k in d["keys"]})
-        if call[1].forward_mode.is_target_verify():     # run at its commit, into the scratch (_commit)
-            S.calls[rids][S.copied], S.wrote[_wrote(S.copied)] = call, None
-        else:
-            del S.calls[rids]
-            _replayed(call)
-
-
-# A verify pass leaves linear attention's state alone and keeps it per step in SGLang's scratch until its commit picks
-# the accepted step's. Pipelined, SGLang keeps that scratch a row per running request (201 MB a request and linear layer
-# on Qwen3.8 at 64 rows). Here it holds one launch's requests, by position, and a pass's calls run again into it at
-# its commit (their inputs kept till then: 2 MB a request and layer); on ranks but the head one request's rows serve all
-# linear layers, verified a request at a time and committed after its call runs again.
-
-def _linear(original, attn, forward_batch, *args, **kwargs):
-    """A linear-attention call. The copied layer's in a prefill: its rank keeps its state's slots (_feed). A pass's is
-    kept to run again (_replayed): a verify pass's on scratch rows by position, and on the replica's rank the copied
-    layer's, given its inputs by the pass's update (_made, _apply)."""
-    from p2p import prompts
-    passes, verify = _passes(forward_batch), forward_batch.forward_mode.is_target_verify()
-    if S.replaying or S.scheduler is None:
-        return original(attn, forward_batch, *args, **kwargs)
-    copied = S.planned and not S.discard and attn.layer_id == S.copied and S.copied is not None
-    from sglang.srt.model_executor.forward_context import get_forward_context
-    ctx = get_forward_context()
-    backend = getattr(ctx.attn_backend, "linear_attn_backend", ctx.attn_backend)
-    if copied and S.feeds is not None and not passes and not prompts.P.forward:     # (in pieces: once a piece)
-        slots = backend.forward_metadata.mamba_cache_indices
-        S.taken["slots"] = torch.cat([S.taken["slots"], slots]).unique() if "slots" in S.taken else slots.clone()
-    updated = copied and S.fed is not None and passes
-    if not (verify and S.scratch or updated):
-        return original(attn, forward_batch, *args, **kwargs)
-    fb = _copy.copy(forward_batch)          # run again after other requests' passes, which reuse this tensor
-    fb.req_pool_indices = forward_batch.req_pool_indices.clone()
-    if getattr(fb, "residual_stream", None) is not None:
-        fb.residual_stream = None           # the layer's hidden states (set_written), which the call doesn't read
-    rids = _rids(S.scheduler)
-    S.calls.setdefault(rids, {})[attn.layer_id] = (attn, fb, _cloned(backend.forward_metadata), ctx,
-                                                   *((None, None) if updated else (args, kwargs)))  # update's: _apply
-    if not verify:
-        return original(attn, forward_batch, *args, **kwargs)
-    assert S.scratch, "a verify pass under pipelining needs SGLANG_ENABLE_PP_SPEC"
-    assert S.one or forward_batch.batch_size <= S.scratch_rows, \
-        f"a verify pass of {forward_batch.batch_size} requests, with linear attention's scratch for {S.scratch_rows}"
-    S.wrote[_wrote(attn.layer_id)] = (attn.layer_id, _written(rids, forward_batch.batch_size - 1))
-    with family.restored_state(attn, verify=True):         # by position where so (_forward)
-        if S.one and forward_batch.batch_size > 1:
-            return _each_request((attn, forward_batch, backend.forward_metadata, ctx, args, kwargs), backend,
-                                 lambda c: original(c[0], c[1], *c[4], **c[5]))
-        return original(attn, forward_batch, *args, **kwargs)
-
-
-def _written(rids: tuple, i: int = 0):
-    """What S.wrote keeps of the scratch rows a pass of rids wrote: the pass, or with S.one its request i."""
-    return (rids, i) if S.one else rids
-
-
-def _wrote(layer: int) -> int:
-    """S.wrote's key for a linear layer's scratch: one for all where they share it (S.shared)."""
-    return -1 if S.shared else layer
-
-
-def _each_request(call: tuple, backend, run) -> torch.Tensor:
-    """A verify call of several requests run a request at a time (S.one), each on scratch row 0: the call's output,
-    theirs one after another."""
-    kept, outs, rows = backend.forward_metadata, [], _tokens_in(call) // call[1].batch_size
-    try:
-        for part in _requests(call):
-            backend.forward_metadata = part[2]
-            outs.append(run(part))
-    finally:
-        backend.forward_metadata = kept
-
-    def joined(parts):
-        dim = 0 if parts[0].shape[0] == rows else 1         # (rows, ...) or (1, rows, ...)
-        assert parts[0].shape[dim] == rows, (parts[0].shape, rows)
-        return torch.cat(parts, dim)
-    return tuple(map(joined, zip(*outs))) if isinstance(outs[0], tuple) else joined(outs)
-
-
-def _tokens_in(call: tuple) -> int:
-    """The tokens of a linear-attention call: its first tensor input's rows (mixed_qkv, by place or by name)."""
-    return next(t for t in (*call[4], *call[5].values()) if torch.is_tensor(t)).shape[0]
-
-
-def _apart(t: torch.Tensor, n: int) -> list:
-    """t's parts for n requests, its rows in n equal runs, each 16-byte aligned as Triton specializes a pointer (one
-    that isn't compiles a kernel of its own while serving): views where they are, else rows of a padded copy."""
-    k, flat = t.shape[0] // n, t.reshape(n, -1)
-    width = flat.shape[1] * t.element_size()
-    if n == 1 or width % 16 == 0 and t.data_ptr() % 16 == 0:
-        return list(t.split(k))
-    pad = flat.new_empty(n, -(-width // 16) * 16 // t.element_size())
-    pad[:, :flat.shape[1]] = flat
-    return [pad[i, :flat.shape[1]].view(k, *t.shape[1:]) for i in range(n)]
-
-
-def _requests(call: tuple) -> list:
-    """Each request's part of a verify call of several (S.one): its forward batch, linear attention's set-up and
-    inputs, cut where a tensor has a row, or a run of rows, a request."""
-    attn, fb, metadata, ctx, args, kwargs = call
-    n = fb.batch_size
-    rows = _tokens_in(call) // n
-
-    def parts(t, what: str = ""):
-        if torch.is_tensor(t) and t.dim() and t.shape[0] in (n, n * rows):
-            return _apart(t, n)
-        assert not what, f"linear attention's {what} {tuple(t.shape)}: not split by request ({n} of {rows} rows)"
-        return [t] * n
-    fbs, sets = [_copy.copy(fb) for _ in range(n)], [_copy.copy(metadata) for _ in range(n)]
-    for sub in fbs:
-        sub.batch_size = 1
-    for k in ("req_pool_indices", "seq_lens", "seq_lens_cpu", "input_ids", "positions", "out_cache_loc"):
-        for sub, x in zip(fbs, parts(getattr(fb, k, None))):
-            setattr(sub, k, x)
-    for k, v in vars(metadata).items():
-        if torch.is_tensor(v) and v.dim() and v.numel():
-            for sub, x in zip(sets, [v[:2] - v[0]] * n if k == "query_start_loc" else parts(v, f"set-up {k}")):
-                setattr(sub, k, x)
-    ins, named = [parts(a) for a in args], {k: parts(v) for k, v in kwargs.items()}
-    return [(attn, fbs[i], sets[i], ctx, tuple(a[i] for a in ins), {k: v[i] for k, v in named.items()})
-            for i in range(n)]
-
-
-def _replayed(call: tuple) -> None:
-    """A pass's linear-attention call run again, on its own set-up: on a verify pass its scratch rows (and conv state)
-    as that call left them, or as the copied layer's would with that layer's inputs; on a decode, the copied layer's."""
-    from sglang.srt.model_executor.forward_context import forward_context
-    attn, fb, metadata, ctx, args, kwargs = call
-    backend = getattr(ctx.attn_backend, "linear_attn_backend", ctx.attn_backend)
-    kept, S.replaying = backend.forward_metadata, True
-    try:
-        with forward_context(ctx), _by_position() if fb.forward_mode.is_target_verify() else contextlib.nullcontext():
-            backend.forward_metadata = metadata
-            attn(fb, *args, **kwargs)
-    finally:
-        backend.forward_metadata, S.replaying = kept, False
-
+# Linear attention's verify scratch by position (p2p.linear).
 
 def _by_position():
     """_positional where linear attention's verify scratch holds one launch (S.scratch); else nothing."""
@@ -2264,161 +1950,7 @@ def _positional():
             os.environ[name] = kept
 
 
-def _scratch_rows(running: int) -> int:
-    """The most requests linear attention's verify scratch holds here of this many running: one, its verify run a
-    request at a time (S.one); on the head, which commits at once, a microbatch's (SGLang's own if unset)."""
-    from sglang.srt.runtime_context import get_parallel
-    p = get_parallel()
-    if S.one and p.pp_rank != p.pp_size - 1:
-        return 1
-    return max(1, min(running, p.pp_max_micro_batch_size or max(running // p.pp_size, 1)))
-
-
-def _scratch_pool(original, pool, *args, **kwargs):
-    """SGLang's linear-attention state pool, with verify scratch for one launch's requests (_scratch_rows)."""
-    from sglang.srt.runtime_context import get_parallel
-    assert not kwargs.get("enable_linear_replayssm_spec"), "p2p verifies trees; SGLang's ReplaySSM: chains only"
-    S.one = get_parallel().pp_rank != get_parallel().pp_size - 1
-    if kwargs.get("speculative_num_draft_tokens") is not None and S.ranks is not None:
-        S.scratch_rows = _scratch_rows(kwargs["spec_state_size"])
-        kwargs["spec_state_size"] = S.scratch_rows - S.one     # SGLang adds a padding row: S.one's one row is that
-    out = original(pool, *args, **kwargs)
-    if S.one and S.scratch_rows is not None:
-        _share_scratch(pool)
-    return out
-
-
-def _share_scratch(pool) -> None:
-    """Verified a request at a time (S.one), one request's rows of linear attention's verify scratch for all the
-    rank's layers: a call reads and writes them within itself, and a commit runs each layer's call again just before
-    it commits that layer (_state_committed)."""
-    cache = getattr(pool, "mamba_cache", None)
-    t = getattr(cache, "intermediate_ssm", None)
-    if t is None or t.dim() < 3 or not t.numel():
-        return
-    shape, dtype, device = t.shape, t.dtype, t.device
-    pool.mamba_cache = dataclasses.replace(cache, intermediate_ssm=None)
-    del t, cache
-    torch.cuda.empty_cache()
-    one = torch.zeros(shape[2:], dtype=dtype, device=device)
-    pool.mamba_cache, S.shared = dataclasses.replace(pool.mamba_cache, intermediate_ssm=one.expand(shape)), True
-
-
-def _scratch_budget(original, configurator, rest: float) -> float:
-    """The GPU memory left for the KV cache once SGLang sets aside its linear-attention state pool: where it sizes that
-    by the requests running, its verify scratch only for one launch's (_scratch_pool)."""
-    from sglang.srt.mem_cache.kv_cache_configurator import _pd_prefill_skips_mamba_spec_state
-    from sglang.srt.runtime_context import get_memory, get_parallel, get_schedule, get_spec
-    by_requests = get_schedule().max_mamba_cache_size is None and get_memory().disable_radix_cache \
-        and get_schedule().max_running_requests is not None
-    out = original(configurator, rest)
-    if not by_requests or S.ranks is None or configurator.spec_algorithm.is_none() \
-            or _pd_prefill_skips_mamba_spec_state():
-        return out
-    params = configurator.mambaish_config.mamba2_cache_params
-    stage = max(sum(r.start <= i < r.end for i in params.layers) for r in S.ranks)    # as SGLang charges a stage
-    per_request = params.mamba_cache_per_req * stage / max(len(params.layers), 1)
-    k, p = get_schedule().max_mamba_cache_size, get_parallel()
-    held = 1 / max(stage, 1) if S.one and p.pp_rank != p.pp_size - 1 else _scratch_rows(k)    # _share_scratch
-    return out + per_request * (k - held) * get_spec().speculative_num_draft_tokens / (1 << 30)
-
-
-def _cloned(metadata):
-    """A copy of linear attention's set-up for its commit to run the call again on, each tensor with its strides
-    (Triton takes them as constants: a contiguous copy would compile again while serving)."""
-    out = _copy.copy(metadata)
-    for k, v in vars(metadata).items():
-        if torch.is_tensor(v) and 0 not in v.stride():
-            setattr(out, k, torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device=v.device).copy_(v))
-        elif hasattr(v, "clone"):
-            setattr(out, k, v.clone())
-    return out
-
-
-def _commit(original, worker, batch, *args, **kwargs):
-    """A verify pass's linear-attention state committed: after the copied layer's updates so far (_drain), the pass's
-    calls run again into the scratch, but where it wrote it last, and SGLang commits from it by position on the
-    pass's set-up; all on the forward stream, behind the passes queued there, which use the same scratch rows."""
-    if S.scheduler is None:                 # (as its passes ran: _linear)
-        with _by_position():
-            return original(worker, batch, *args, **kwargs)
-    rids = tuple(r.rid for r in batch.reqs)
-    _drain(S.scheduler, rids)
-    calls = S.calls.pop(rids, {})
-    for old in [k for k in S.calls if not set(k).isdisjoint(rids)]:     # their passes that were never committed
-        del S.calls[old]
-    assert calls or not S.wrote or S.scheduler.pp_group.is_last_rank, f"no linear-attention calls kept for {rids}"
-    if not calls:                           # no linear attention here (or none to run again)
-        with _by_position():
-            return original(worker, batch, *args, **kwargs)
-    current, forward = torch.cuda.current_stream(), S.scheduler.forward_stream
-    forward.wait_stream(current)
-    for t in (*args, *kwargs.values(), batch.req_pool_indices, batch.seq_lens):
-        if torch.is_tensor(t):
-            t.record_stream(forward)
-    attn, fb, metadata, ctx, *_ = next(iter(calls.values()))
-    backend = getattr(ctx.attn_backend, "linear_attn_backend", ctx.attn_backend)
-    assert all(c[4] is not None for c in calls.values()), f"no update came for {rids}'s copied layer (_apply)"
-    S.verifying = True                      # its calls run again: _late_compiles
-    try:
-        with torch.cuda.stream(forward):
-            if S.one and (fb.batch_size > 1 or S.shared):
-                S.committing = (rids, calls)    # a request at a time, or a layer at a time (_state_committed)
-            else:
-                for layer, call in calls.items():
-                    if S.wrote.get(_wrote(layer)) != (layer, _written(rids)):
-                        _replayed(call)
-                        S.wrote[_wrote(layer)] = (layer, _written(rids))
-            kept, backend.forward_metadata = backend.forward_metadata, metadata
-            try:
-                with _by_position():
-                    return original(worker, batch, *args, **kwargs)
-            finally:
-                backend.forward_metadata, S.committing = kept, None
-    finally:
-        S.verifying = False
-
-
-def _state_committed(original, backend, last_correct_step_indices, mamba_track_indices, mamba_steps_to_track, model,
-                     req_pool_indices=None):
-    """SGLang's commit of a verify pass's linear-attention state from the scratch, by position. A pass verified a
-    request at a time (S.one) commits so: each request's calls run again into scratch row 0 (but the last one's, if
-    nothing has run since), then its own commit; where the layers share that row (S.shared), a layer at a time."""
-    args = dict(mamba_track_indices=mamba_track_indices, mamba_steps_to_track=mamba_steps_to_track, model=model,
-                req_pool_indices=req_pool_indices)
-    if S.committing is None:
-        return original(backend, last_correct_step_indices, **args)
-    rids, calls = S.committing
-    linear, n = backend.linear_attn_backend, last_correct_step_indices.shape[0]
-    assert all(c[1].batch_size == n for c in calls.values()), (n, [c[1].batch_size for c in calls.values()])
-    pool = linear.req_to_token_pool
-    kept, whole = linear.forward_metadata, pool.mamba_pool.mamba_cache
-    try:
-        each = {layer: _requests(call) for layer, call in calls.items()}
-        for i in range(n):
-            mine = {k: v[i:i + 1] if torch.is_tensor(v) else v for k, v in args.items()}
-            for layer, parts in each.items():
-                if S.wrote.get(_wrote(layer)) != (layer, (rids, i)):
-                    _replayed(parts[i])
-                    S.wrote[_wrote(layer)] = (layer, (rids, i))
-                if S.shared:
-                    linear.forward_metadata = parts[i][2]
-                    pool.mamba_pool.mamba_cache = _layer_of(whole, pool.mamba2_layer_index(layer))
-                    original(backend, last_correct_step_indices[i:i + 1], **mine)
-                    pool.mamba_pool.mamba_cache = whole
-            if not S.shared:
-                linear.forward_metadata = next(iter(each.values()))[i][2]
-                original(backend, last_correct_step_indices[i:i + 1], **mine)
-    finally:
-        linear.forward_metadata, pool.mamba_pool.mamba_cache = kept, whole
-
-
-def _layer_of(cache, j: int):
-    """SGLang's linear-attention state of all layers as of one, layer j (_state_committed), on the shared row."""
-    cut = lambda v: None if v is None else [x[j:j + 1] for x in v] if isinstance(v, list) else v[j:j + 1]
-    out = {f.name: cut(getattr(cache, f.name)) for f in dataclasses.fields(cache)}
-    return dataclasses.replace(cache, **out | {"intermediate_ssm": cache.intermediate_ssm[:1, :1]})
-
+# Memory: FlashInfer's buffers, set-ups the head defers.
 
 def _kv_move(original, pool, *args, **kwargs):
     """SGLang's K/V move after a tree's verify in launches of at most KV_MOVE tokens: at its own 256 it spills
@@ -2439,8 +1971,6 @@ def _kv_move(original, pool, *args, **kwargs):
                 real(pool.data_ptrs, pool.data_strides, loc, loc, n, upper, cfg)
     return out
 
-
-# Memory: FlashInfer's buffers, set-ups the head defers.
 
 def _idle_flashinfer(backend) -> int:
     """FlashInfer's buffers on a rank whose layers have linear attention only, given back (their bytes): it never plans
@@ -2517,7 +2047,7 @@ def _deferred(original, backend, forward_batch):
     S.deferred = True
 
 
-# Building and loading: the head embeds, rank 0 holds no table, a replica's rank never holds the copied layer whole.
+# Building and loading: the head embeds, rank 0 holds no table.
 
 def _embedding(model) -> tuple:
     """(parent module, attribute) of the model's input embedding: SGLang's get_input_embeddings()."""
@@ -2530,8 +2060,9 @@ def _embedding(model) -> tuple:
 def _construct(original, loader, **kwargs):
     """The target model, built and loaded by SGLang as on a stage that embeds (the head) or doesn't (rank 0)."""
     from sglang.srt.distributed.parallel_state import get_pp_group
+    from p2p import diag
     if S.target is None:
-        S.stages.append(_device_memory("before the model"))
+        S.stages.append(diag.device_memory("before the model"))
     g = get_pp_group()
     if S.target is None and g.world_size > 1 and g.rank_in_group in (0, g.world_size - 1):
         S.pretend = {"is_first_rank": g.rank_in_group == g.world_size - 1}
@@ -2549,88 +2080,16 @@ def _head(model):
     return heads[0]
 
 
-def _built(original, num_hidden_layers, layer_fn, *args, **kwargs):
-    """SGLang's decoder layers: on a replica's rank that loads its replica (P2P_PP_REPLICAS) the copied layer's
-    projections are made, loaded and post-processed on the CPU (_on_cpu, _post_load), as the replica replaces them."""
-    pp_size = kwargs.get("pp_size", args[1] if len(args) > 1 else None)
-    if S.target is not None or not os.environ.get("P2P_PP_REPLICAS") or not pp_size or pp_size < 2:
-        return original(num_hidden_layers, layer_fn, *args, **kwargs)
-
-    def built(idx, prefix):
-        from sglang.srt.runtime_context import get_parallel
-        i = get_parallel().pp_rank
-        if partners(S.ranks, i)[1] is None or idx != S.ranks[i].start:
-            return layer_fn(idx=idx, prefix=prefix)
-        S.building = True
-        try:
-            layer = layer_fn(idx=idx, prefix=prefix)
-        finally:
-            S.building = False
-        S.on_cpu = {id(m) for m in layer.modules()}
-        _viewed_to_gpu(layer)
-        return layer
-    return original(num_hidden_layers, functools.wraps(layer_fn)(built), *args, **kwargs)
-
-
-def _viewed_to_gpu(layer) -> None:
-    """Weights built on the CPU that a module keeps a plain view of (RadixLinearAttention, of its convolution's) go to
-    the GPU now, their views made again over them: a view wouldn't follow a weight moved later (_load)."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    built = {p.untyped_storage().data_ptr(): p for p in layer.parameters() if p.device.type == "cpu" and p.numel()}
-    on = lambda t: built.get(t.untyped_storage().data_ptr()) if torch.is_tensor(t) and t.device.type == "cpu" else None
-    for m in layer.modules():
-        for name, v in list(vars(m).items()):
-            views = v if isinstance(v, (tuple, list)) else (v,)
-            if name.startswith("_") or not any(on(t) is not None for t in views):
-                continue
-            again = []
-            for t in views:
-                p = on(t)
-                if p is not None and p.device.type == "cpu":
-                    assert p.is_contiguous() and p.storage_offset() == 0, name
-                    p.data = p.data.to(device)
-                again.append(t if p is None else p if t is p
-                             else p.data.as_strided(t.size(), t.stride(), t.storage_offset()))
-            setattr(m, name, type(v)(again) if isinstance(v, (tuple, list)) else again[0])
-
-
-def _on_cpu(original, method, layer, *args, **kwargs):
-    """An unquantized projection's weights, made on the CPU while the copied layer is built on a replica's rank."""
-    if not S.building:
-        return original(method, layer, *args, **kwargs)
-    with torch.device("cpu"):
-        return original(method, layer, *args, **kwargs)
-
-
-def _post_load(original, module, target_device):
-    """SGLang's post-load step for a module's weights: on the CPU for the copied layer's built there (_built)."""
-    return original(module, torch.device("cpu") if id(module) in S.on_cpu else target_device)
-
-
 def _load(original, model, weights, target_device):
-    """The target model's weights. On a replica's rank the prepared replica replaces the copied layer's projections
-    (P2P_PP_REPLICAS); the head ties its embedding to its head if the model does; rank 0 embeds what the head sends."""
+    """The target model's weights: the head ties its embedding to its head if the model does; rank 0 embeds what the
+    head sends."""
     if S.ranks is None or S.target is not None:            # not routed, or a drafter after its target
         return original(model, weights, target_device)
-    from p2p import prepare, replica
     from sglang.srt.runtime_context import get_parallel
+    from p2p import diag
     S.target, i = model, get_parallel().pp_rank
     out = original(model, weights, target_device)
     _after_input(model)
-    folder, copied = os.environ.get("P2P_PP_REPLICAS"), family.layers(model)[S.ranks[i].start]
-    on_cpu = 0
-    if partners(S.ranks, i)[1] is not None:
-        S.staged = replica.staged(copied)   # before a replica replaces the copied layer's projections
-        if folder:
-            on_cpu = sum(t.numel() * t.element_size() for t in copied.parameters() if t.device.type == "cpu")
-            S.prepared = prepare.install_replica(model, os.path.join(folder, f"layer{S.ranks[i].start}.safetensors"),
-                                                 os.environ.get("P2P_PP_REPLICA_FORM", "compact"), device=target_device)
-            assert S.prepared["layer"] == S.ranks[i].start, S.prepared["layer"]
-            for m in copied.modules():      # what the replica keeps of it, built on the CPU
-                for t in (*m._parameters.values(), *m._buffers.values()):
-                    if t is not None and t.device.type == "cpu":
-                        t.data = t.data.to(target_device)
-            S.on_cpu = set()
     if i < len(S.ranks) - 1 and not any(type(m).__name__ == "RadixAttention" for m in model.modules()):
         from sglang.srt.environ import envs     # linear attention only: FlashInfer never plans here (_linear_set_up)
         envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(IDLE_WORKSPACE)
@@ -2643,212 +2102,46 @@ def _load(original, model, weights, target_device):
         model.get_embed_and_head = lambda: (model.get_input_embeddings().weight, _head(model).weight)
     elif i == 0:
         setattr(*_embedding(model), _received())
-    S.loaded = {"peak": torch.cuda.max_memory_allocated(), "after": torch.cuda.memory_allocated(), "on_cpu": on_cpu}
-    S.stages.append(_device_memory("loaded"))
+    S.loaded = {"peak": torch.cuda.max_memory_allocated(), "after": torch.cuda.memory_allocated()}
+    S.stages.append(diag.device_memory("loaded"))
     return out
 
 
-# A spread member's share of replica.py's sum, on decode and verify passes; prefill runs its layers alone.
+# A spread member's share of p2p.plugin's sum, on decode and verify passes; prefill runs its layers alone.
 
-def install_plan(scheduler, layers, plan: "dict | None", sums: dict) -> None:
+def install_plan(scheduler, layers, plan: "dict | None") -> None:
     """Apply a plan on this rank: its whole groups as on one GPU, or its member of a spread step; with no plan the
-    spread ranks run one layer each, in sequence."""
-    from p2p import prompts, replica
+    spread ranks run their layers in sequence, as the exact model."""
+    from p2p import plugin
     from sglang.srt.runtime_context import get_parallel
-    if S.scheduler is not None:
-        _drain(S.scheduler)                 # the last pass's update under the plan before
-    replica.remove(layers)
-    i = get_parallel().pp_rank
-    r = S.ranks[i]
+    plugin.remove_groups(layers)
+    r = S.ranks[get_parallel().pp_rank]
     S.scheduler, S.planned = scheduler, bool(plan and plan["groups"])
-    S.feeds, S.fed = partners(S.ranks, i)
-    S.taken, S.pending, S.layouts, S.twin, S.made, S.calls, S.wrote = {}, collections.deque(), {}, None, None, {}, {}
-    prompts.P.leaves = None
-    group, me = steps(S.groups, len(layers))[r.first], layers[r.start]
-    if S.feeds is not None or S.fed is not None:
-        S.copied, S.layer = r.start, me
-    pool = scheduler.tp_worker.model_runner.token_to_kv_pool
-    if S.feeds is not None and not isinstance(pool.set_kv_buffer, functools.partial):
-        pool.set_kv_buffer = functools.partial(_kv_written, pool.set_kv_buffer)
-    if S.fed is not None:                   # the replica's rank never runs the copied layer exact
-        me.forward = functools.partial(_skip, me)
+    S.layouts, S.calls, S.wrote = {}, {}, {}
     if not S.planned:
         return
     assert plan["groups"] == S.groups, "install the plan in P2P_PP_PLAN: the ranks' layers were laid out for it"
     if r.member is None:
-        replica.install(layers, plan, sums, [g for g in plan["groups"] if r.start <= g[0] and g[-1] < r.end])
-        return
-    if S.fed is None:
-        if S.feeds is not None:             # its state's blocks GEMMs of their own, as the replica's rank makes them
-            replica.split(me, S.found[0])
-        me.forward = functools.partial(_member, me, r.member, None)
-        return
-    keep = plan["keep"][str(S.copied)]
-    if S.prepared is not None:
-        assert S.prepared["keep"] == keep, f"the replica in P2P_PP_REPLICAS keeps {S.prepared['keep']}, the plan {keep}"
+        held = lambda g: r.start <= _members(g)[0][0] and _members(g)[-1][-1] < r.end
+        plugin.install_groups(layers, [g for g in plan["groups"] if held(g)])
     else:
-        assert min(keep.values()) >= 100, \
-            f"layer {S.copied}'s replica is pruned: prepare it ahead of time (p2p replicas) and set P2P_PP_REPLICAS"
-    own = layers[group[-1]]
-    me.forward = functools.partial(_member, me, r.member, own)
-    own.forward = functools.partial(_through, own)
+        block = [layers[i] for i in range(r.start, r.end)]
+        for layer in block:
+            layer.forward = functools.partial(_member, block, r.member, r.first == 0, layer)
 
 
-def _member(me, k: int, own, *args, **kw):
-    """Member k's part of the step, in the model's dtype: l(h) for the first, l(h) - h for the middle ones, own(x) - x
-    for the last, where x = copy(h) runs on the replica. In prefill the last member passes its input on."""
+def _member(block: list, k: int, entry: bool, layer, *args, **kw):
+    """Member k's part of the step, made by its block's first layer in the model's dtype: b(h) for the first member,
+    b(h) - h for the others, b the block's layers in sequence; its other layers pass it on. entry: the first step,
+    whose input h is the head's embedding (plugin.step_input)."""
     from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-    from p2p import prompts, replica
-    named = replica._by_name(me, args, kw)
+    from p2p import plugin
+    named = plugin.by_name(layer, args, kw)
     fb, h = named["forward_batch"], named["hidden_states"]
     if not _passes(fb):
-        if own is not None and prompts.P.twin:
-            prompts.made(me, named)
-        if own is None and prompts.P.forward and S.feeds is not None and prompts.probed(me, named):
-            replica.split(me, S.found[0])          # as the replica's rank finds the same on this piece
-        return h if own is not None else type(me).forward(me, **named)
-    out, residual = residual_batch.stream_of(fb).export(h)
-    h = out if residual is None else out + residual
-    if own is None:
-        if S.feeds is not None and not S.discard and \
-                replica.probed(S.found, me, lambda: replica._run(me, h, named), fb):
-            replica.split(me, S.found[0])          # as the replica's rank finds the same on this pass (_made)
-        y = replica._run(me, h, named)
-        part = y if k == 0 else (y.float() - h.float()).to(y.dtype)
-    else:
-        if not S.discard:                      # the copied layer's update for this pass, made here
-            _made(me, h, named)
-        with family.restored_state(me):        # the copy's guess for this token leaves no trace in the layer's state
-            x = replica._run(me, h, named)
-        part = (replica._run(own, x, named).float() - x.float()).to(x.dtype)
-    return residual_batch.set_written(part, fb)
-
-
-def _through(layer, *args, **kw):
-    """The last member's own layer: its part was made in the copied layer's call, so it passes it on."""
-    from p2p import replica
-    named = replica._by_name(layer, args, kw)
-    return named["hidden_states"] if _passes(named["forward_batch"]) else type(layer).forward(layer, **named)
-
-
-def _skip(layer, *args, **kw):
-    from p2p import replica
-    return replica._by_name(layer, args, kw)["hidden_states"]
-
-
-def _handoff(boundary, forward_batch):
-    """The boundary a stage's input is restored at (p2p.pp HANDOFF): where layers run in sequence, the replica's rank
-    starts at its own layer, not the one it copies (but on that layer's input for a prompt, p2p.prompts.made)."""
-    from p2p import prompts
-    if S.fed is not None and not prompts.P.twin and not (S.planned and _passes(forward_batch)):
-        from sglang.srt.runtime_context import get_parallel
-        layers, r = family.layers(S.target), S.ranks[get_parallel().pp_rank]
-        name = next(k for k, v in vars(layers[r.start]).items() if v is boundary)
-        boundary = getattr(layers[r.prefill], name)
-    return boundary
-
-
-# What a rank holds (p2p_held).
-
-def p2p_held(self, path: str, reset: bool = False) -> None:
-    """Write path/pp<rank>.json: per layer its zero share and bytes, the embedding's, the twin's rows and blocks,
-    loading, verify scratch, GPU memory by part and stage, spilling kernels, what ran (S.pieces), and on the head a
-    pass's verify and draft (ms), its trips and kept prompts. reset: no zero counts, the peak counted afresh."""
-    from sglang.srt.runtime_context import get_parallel
-    from p2p import prompts
-    from p2p.plugin import _layers
-    model = self.tp_worker.model_runner.model
-    used = {"allocated": torch.cuda.memory_allocated(), "peak": torch.cuda.max_memory_allocated(),   # before the zero
-            "reserved": torch.cuda.memory_reserved()}                                               # counts below
-    S.stages.append(_device_memory("held"))
-    embedding = sum(p.numel() * p.element_size() for p in model.get_input_embeddings().parameters())
-    out, compact_bytes = {}, 0
-    for i, layer in enumerate(_layers(self)):
-        if type(layer).__name__ == "PPMissingLayer":
-            continue
-        modules = dict(layer.named_modules())
-        each = {p.path: p for p in family.projections(layer).values()}.values()
-        ws = [getattr(modules[p.path], p.param) for p in each]
-        n = sum(w.numel() for w in ws)
-        compact = sum(m.quant_method.nbytes() for m in layer.modules()
-                      if hasattr(getattr(m, "quant_method", None), "nbytes"))
-        compact_bytes += compact            # a compact replica's tiles: not the module's parameters or buffers
-        out[i] = {"zero": sum((w == 0).sum().item() for w in ws) / n if n and not reset else None,
-                  "bytes": sum(w.numel() * w.element_size() for w in layer.parameters()) + compact}
-    runner = self.tp_worker.model_runner
-    pool = getattr(runner.req_to_token_pool, "mamba_pool", None)
-    cache = getattr(pool, "mamba_cache", None)
-    spec = [getattr(cache, "intermediate_ssm", None), *(getattr(pool, "_intermediate_conv_window_phys", None) or ())]
-    scratch, ssm = _gpu_bytes([t for t in spec if t is not None], 1), spec[0]    # storages: views share them
-    sets = None if ssm is None or not ssm.numel() else \
-        ssm.untyped_storage().nbytes() // (ssm[0, 0].numel() * ssm.element_size())
-    seen = set()                            # each storage counted once, in the first part it is in
-    gpu = {"weights": _gpu_bytes(model, seen=seen), "state": _gpu_bytes(cache, seen=seen) - scratch,
-           "requests": _gpu_bytes(runner.req_to_token_pool, seen=seen),
-           "kv": _gpu_bytes(runner.token_to_kv_pool, seen=seen), **used}
-    name = os.path.join(path, f"pp{get_parallel().pp_rank}.json")
-    with open(name + ".part", "w") as f:
-        json.dump({"layers": out, "embedding": embedding, "state_rows": S.twin_bytes, "compact": compact_bytes,
-                   "pid": os.getpid(), "stages": S.stages, "spills": _spills(), "idle_freed": S.idle_freed,
-                   "workspace_sized": S.workspace_sized, "state_blocks": {p: sorted(b) for p, b in S.found[0].items()},
-                   "loaded": S.loaded, "scratch": scratch, "scratch_rows": S.scratch_rows, "scratch_sets": sets,
-                   "gpu": gpu, "updates": S.updates, "pieces": S.pieces | prompts.P.pieces, "learned": S.learned,
-                   "pair": [list(S.hold["costs"]) if S.hold else [], list(S.trips)], "pc": prompts.kept()}, f)
-    os.replace(name + ".part", name)
-    if reset:
-        torch.cuda.reset_peak_memory_stats()
-
-
-def _device_memory(stage: str) -> dict:
-    """The GPU memory the driver has given this process at a stage (the device's used bytes, so others' too), what
-    torch holds of it, and the local memory kept for every thread the GPU can run (cuCtxGetLimit's stack)."""
-    if not torch.cuda.is_initialized():
-        return {"stage": stage}
-    free, total = torch.cuda.mem_get_info()
-    stack, props = ctypes.c_size_t(), torch.cuda.get_device_properties(torch.cuda.current_device())
-    ctypes.CDLL("libcuda.so.1").cuCtxGetLimit(ctypes.byref(stack), 0)                  # CU_LIMIT_STACK_SIZE
-    return {"stage": stage, "device_used": total - free, "reserved": torch.cuda.memory_reserved(),
-            "allocated": torch.cuda.memory_allocated(), "stack": stack.value,
-            "local": stack.value * props.multi_processor_count * props.max_threads_per_multi_processor}
-
-
-def _spills() -> list:
-    """The Triton kernels this process loaded that spill registers or use local memory: [name, spills, local bytes a
-    thread] (cuFuncGetAttribute)."""
-    import gc
-    from triton.runtime.jit import JITFunction
-
-    def jit(o) -> bool:
-        try:
-            return isinstance(o, JITFunction)
-        except ReferenceError:              # a weak proxy whose object is gone
-            return False
-    cuda, out = ctypes.CDLL("libcuda.so.1"), []
-    for fn in [o for o in gc.get_objects() if jit(o)]:
-        for caches in list(fn.device_caches.values()):
-            for k in list(caches[0].values()):
-                if not getattr(k, "function", None):
-                    continue
-                local = ctypes.c_int()
-                cuda.cuFuncGetAttribute(ctypes.byref(local), 3, ctypes.c_void_p(k.function))  # LOCAL_SIZE_BYTES
-                if k.n_spills or local.value:
-                    out.append([k.name, k.n_spills, local.value])
-    return sorted(out, key=lambda r: -r[2])
-
-
-def _gpu_bytes(obj, depth: int = 4, seen=None) -> int:
-    """The bytes of the GPU tensors an object holds (a module's parameters and buffers; else its attributes, a few
-    levels down), each storage once."""
-    seen = set() if seen is None else seen
-    if torch.is_tensor(obj):
-        if not obj.is_cuda or obj.untyped_storage().data_ptr() in seen:
-            return 0
-        seen.add(obj.untyped_storage().data_ptr())
-        return obj.untyped_storage().nbytes()
-    if isinstance(obj, torch.nn.Module):
-        return sum(_gpu_bytes(t, 0, seen) for t in (*obj.parameters(), *obj.buffers()))
-    if depth == 0 or obj is None or isinstance(obj, (str, bytes, int, float, bool)):
-        return 0
-    items = list(obj.values()) if isinstance(obj, dict) else list(obj) if isinstance(obj, (list, tuple)) else \
-        list(vars(obj).values()) if hasattr(obj, "__dict__") else ()     # copies: SGLang may change them meanwhile
-    return sum(_gpu_bytes(v, depth - 1, seen) for v in items)
+        return type(layer).forward(layer, **named)
+    if layer is not block[0]:
+        return h
+    h = plugin.step_input(layer, h, fb, entry)
+    y = plugin.run_block(block, h, named)
+    return residual_batch.set_written(y if k == 0 else (y.float() - h.float()).to(y.dtype), fb)
