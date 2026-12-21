@@ -1,0 +1,22 @@
+[package]
+name = "p2p"
+version = "0.1.0"
+edition = "2021"
+description = "Nodes far apart serving a model together: bootstrap, nodes, client over libp2p"
+
+[dependencies]
+anyhow = "1.0.105"
+futures = "0.3.34"
+libp2p = { version = "0.57.1", features = ["tokio", "quic", "tcp", "noise", "yamux", "identify", "ping", "relay", "dcutr", "request-response", "cbor", "macros", "dns", "ed25519", "serde"] }
+libp2p-stream = "0.5.0-alpha"
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+zstd = { version = "0.14.5", features = ["experimental"] }
+
+# a thread that panics ends its process: a node that can't compute leaves its ring, instead of beating on
+[profile.release]
+panic = "abort"

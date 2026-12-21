@@ -1,7 +1,22 @@
-p2pLLM_draft/
+# local data: experiment runs, models, caches, drafts
 runs/
 .cache/
+p2pLLM_draft/
+*.gguf
+
+# builds: CMake (build/, build-cpu/, ...), Cargo
+build*/
+net/target/
+compile_commands.json
+
+# libp2p identities (private keys), logs, core dumps
+*.key
+*.log
+core
+core.[0-9]*
+
+# Python (model conversion), editors
 .venv/
 __pycache__/
-*.egg-info/
-.pytest_cache/
+.vscode/
+.idea/
