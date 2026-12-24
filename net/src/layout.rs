@@ -237,7 +237,9 @@ impl<I: Copy + Eq + Ord + Hash> Layout<I> {
         if ids.len() < n {
             return None;
         }
-        let d: Vec<Vec<f32>> = ids.iter().map(|&a| ids.iter().map(|&b| self.far(a, b).unwrap_or(APART)).collect()).collect();
+        // the same both ways, though each end measures: else exchanging links may never end
+        let ms = |a: I, b: I| self.far(a, b).unwrap_or(APART);
+        let d: Vec<Vec<f32>> = ids.iter().map(|&a| ids.iter().map(|&b| ms(a, b).max(ms(b, a))).collect()).collect();
         let cycle = |start: usize| {
             let mut p = vec![start];
             while p.len() < n {
@@ -514,6 +516,20 @@ mod tests {
                 assert!(x != 7 || l.held(|_| true) == [2; 4], "{:?}", l.held(|_| true));
             }
             assert_eq!(l.held(|_| true), [3; 4]);
+        }
+    }
+
+    #[test]
+    fn first_nodes_measure_each_way() {
+        // each end measures a link itself, so the two differ a little
+        for seed in 0..300 {
+            let mut l = Layout::new(20, seed);
+            (0..20).for_each(|x| _ = l.nodes.insert(x, Node::new(64, false)));
+            for (x, y) in (0..400).map(|i| (i / 20, i % 20)).filter(|(x, y)| x != y) {
+                let d = 5.0 + l.random(300) as f32 / 1e3;
+                l.nodes.get_mut(&x).unwrap().far.insert(y, d);
+            }
+            assert_eq!(l.first().unwrap().len(), 20);
         }
     }
 
