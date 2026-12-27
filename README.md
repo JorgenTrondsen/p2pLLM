@@ -11,12 +11,15 @@ usual, then cut: layer `layer_start` reads the batch's embeddings (the previous 
 input becomes the output, and every op that needs a phantom is dropped. `node/engine.cpp` wraps this in a small C API for
 the networking.
 
-**Any model whose layers pass on one hidden state works.** Nothing is written for one model: `scripts/archs.sh` splits a
-tiny model of every architecture llama.cpp can make one of and compares it with the whole, bit for bit (134 of 156 the
-same, among them Qwen3.5, Llama, Gemma 3, DeepSeek-V3.2, GLM-5, Mistral, MiniMax and gpt-oss). Models whose later layers
-read the token embeddings, other layers' outputs or their caches again are refused when they load (among them Qwen4,
-Kimi K3, DeepSeek-V4 and Gemma 4's small models). Drafting needs a model with MTP layers and a cache that can take draft
-trees (attention, and Qwen3.5's linear attention); without, a path makes a token a pass.
+**Any model whose layers pass on one hidden state works**, also as several streams side by side (Qwen4, DeepSeek-V4). Nothing is
+written for one model: `scripts/archs.sh` splits a tiny model of every architecture llama.cpp can make one of and compares it with
+the whole, bit for bit (141 of 158 the same, among them Qwen3.5, Qwen4, Llama, Gemma 3, DeepSeek-V3.2 and V4, GLM-5, Mistral, MiniMax
+and gpt-oss). Models whose later layers read other layers' outputs or their caches again are refused when they load (among them
+Kimi K3, DeepSeek-V4.1 and Gemma 4's small models). Layers that read the token ids must all be on the first node: Qwen4's second
+layer does, so its first cut is at layer 2 or later. It looks them up in an 11 GB table that stays in the file, which that node needs
+in free RAM or on a fast local disk: from a network drive it held the whole path up. Drafting needs a model with MTP layers and a
+cache that can take draft trees (attention, Qwen3.5's linear attention, Qwen4's sparse attention); without, a path makes a token a
+pass.
 
 **The bootstrap delegates, by latency.** The layers are cut in fixed ranges (`--cuts`), and any node holding one can be followed by
 any node holding the next. To know who is near whom without linking everyone to everyone, the bootstrap keeps 12 references, nodes
@@ -78,10 +81,11 @@ likelier guesses go, until hardly any rows queue, and less likely ones again whe
 easy to guess then sends more rows than one whose aren't. It needs no settings: it finds what the path takes, whether its
 links or its GPUs are the limit.
 
-**Hidden states go small.** llama.cpp keeps them in f32. A node sends each value as a number of even steps, 22 to its row's
-median value, Huffman-coded by zstd: about 7.5 bits a value instead of 32. The few values over 127 steps go as bf16. The
-rounding changes the model's likeliest next token less often than 8-bit weights do. `--wire f32` sends the states exactly, and
-a path gives the whole model's tokens, but for near ties: how many rows run together depends on timing.
+**Hidden states go small.** llama.cpp keeps them in f32. A node sends each value as a number of even steps, 11 to its row's
+median value, Huffman-coded by zstd: about 6.5 bits a value instead of 32. A value of 127 steps or more takes a byte more,
+the few over 382 go as bf16. The rounding changes the model's likeliest next token about as often as 8-bit weights do. Where
+the state is several streams (Qwen4), each has its own steps. `--wire f32` sends the states exactly, and a path gives the
+whole model's tokens, but for near ties: how many rows run together depends on timing.
 
 **Links are direct.** Peers have libp2p identities and talk over QUIC or TCP (Noise, yamux). Every node also listens
 through the bootstrap's relay and gives that address with its others when it joins. A node dials those it's told to link to at

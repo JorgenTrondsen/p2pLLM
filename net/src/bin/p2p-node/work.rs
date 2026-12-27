@@ -23,6 +23,8 @@ const PIECE: usize = 8;
 /// Draft steps the head takes, while it has passes to draft, before it runs the rows that came back: few, as they wait for it,
 /// and not one, as a run takes about as long as two steps
 const CHECK: usize = 4;
+/// Runs the head does at most before it looks at what came in: with long prompts waiting it would seem stuck for seconds
+const TURN: usize = 8;
 /// How long this thread stays awake for more rows after a run: asleep its core slows down, and the next run with it
 const AWAKE: Duration = Duration::from_millis(5);
 
@@ -89,11 +91,10 @@ struct Req {
     /// root alone without drafting); and the tokens the model picks after those that have run
     pass: Vec<Row>,
     picks: Vec<i32>,
-    /// frames sent; rows in since, with their hidden states (none on a one-node path); rows of a decided pass still to come
-    /// round
+    /// frames sent; rows in since, by frame, their hidden states still packed; rows of a decided pass still to come round
     n: u32,
     wait: usize,
-    hidden: Vec<f32>,
+    came: VecDeque<(usize, Data)>,
     skip: usize,
     /// when the pass's root left; whether there's more of it to draft
     sent: Option<Instant>,
@@ -234,26 +235,23 @@ impl Work {
         let tree = (rows[0].row >= 0).then(|| Tree { row0: rows[0].row, par: of(|r| r.par), keep });
         let f = Rows { req, n, pos: of(|r| r.pos), tree, data: Data::Ids(of(|r| r.id)) };
         if self.e.first {
-            return self.rows(f);
+            self.rows(f);
+        } else {
+            self.send(Out::Next(self.here[&req].next, Frame::Rows(f)));
         }
-        self.send(Out::Next(self.here[&req].next, Frame::Rows(f)));
         Ok(())
     }
 
     /// the head: rows back round wait for what else is in, of any requests, to run together
-    fn rows(&mut self, f: Rows) -> anyhow::Result<()> {
-        let Some(seq) = self.seq_of(&f) else { return Ok(()) };
+    fn rows(&mut self, f: Rows) {
         let n = f.pos.len();
-        let Some(r) = self.reqs.get_mut(&seq) else { return Ok(()) }; // done
+        let Some(r) = self.seq_of(&f).and_then(|seq| self.reqs.get_mut(&seq)) else { return }; // done
         if r.skip > 0 {
             r.skip -= n;
-            return Ok(());
+        } else {
+            r.wait += n;
+            r.came.push_back((n, f.data));
         }
-        r.wait += n;
-        if let Data::Hidden { exact, bytes } = f.data {
-            r.hidden.extend(self.coder.decode(&bytes, n, exact)?);
-        }
-        Ok(())
     }
 
     /// not the head: the first of the rows waiting run, of any requests, and their hidden states go on to each one's next
@@ -334,7 +332,11 @@ impl Work {
         let due = self.steps >= CHECK && self.reqs.values().any(|r| r.wait > 0 && !r.drafting);
         if due || !self.reqs.values().any(|r| r.drafting) {
             self.steps = 0;
-            while self.run_some(&mut decided)? {}
+            for _ in 0..TURN {
+                if !self.run_some(&mut decided)? {
+                    break;
+                }
+            }
         }
         self.draft(&decided)
     }
@@ -343,10 +345,15 @@ impl Work {
     fn run_some(&mut self, decided: &mut Vec<(i32, u64)>) -> anyhow::Result<bool> {
         let (mut rows, mut hidden, mut parts) = (vec![], vec![], vec![]);
         for (&seq, r) in self.reqs.iter_mut().filter(|(s, _)| decided.iter().all(|d| d.0 != **s)) {
-            let n = r.wait.min(ROWS - rows.len()).min(self.o.tree as usize);
+            let (most, mut n) = ((ROWS - rows.len()).min(self.o.tree as usize), 0);
+            while let Some((k, data)) = r.came.pop_front_if(|f| n + f.0 <= most) {
+                if let Data::Hidden { exact, bytes } = data {
+                    hidden.extend(self.coder.decode(&bytes, k, exact)?);
+                }
+                n += k;
+            }
             if n > 0 {
                 rows.extend_from_slice(&r.pass[r.picks.len()..][..n]);
-                hidden.extend(r.hidden.drain(..if self.e.first { 0 } else { n * self.e.n_embd }));
                 r.wait -= n;
                 parts.push((seq, n));
             }
@@ -387,7 +394,7 @@ impl Work {
         tracing::debug!(seq, pos = r.pass[0].pos, n = r.pass.len(), ?path, ?got, "pass at the head");
         r.skip = r.pass.len() - r.picks.len() - r.wait;
         r.wait = 0;
-        r.hidden.clear();
+        r.came.clear();
         r.passes += !prompt as usize;
         for &tok in &got {
             r.made += 1;
@@ -498,7 +505,7 @@ impl Work {
             In::Frame(took, f) => {
                 self.taken.push(took);
                 match f {
-                    Frame::Rows(f) => self.rows(f)?,
+                    Frame::Rows(f) => self.rows(f),
                     Frame::Done { req } if self.here.contains_key(&req) => {
                         self.exit(req);
                         self.send(Out::Done(req));
@@ -516,7 +523,7 @@ impl Work {
 pub fn run(o: Opts, me: PeerId, start: i32, end: i32, rx: std_mpsc::Receiver<In>, out: mpsc::UnboundedSender<Out>, runs: &AtomicU64) -> anyhow::Result<()> {
     let e = Engine::open(&o, start, end)?;
     tracing::info!(first = e.first, head = e.last, drafts = e.n_draft, "layers [{start}, {end}) loaded");
-    let mut w = Work { me, coder: wire::Coder::new(e.n_embd)?, e, out, free: (0..o.seqs).rev().collect(), here: HashMap::new(),
+    let mut w = Work { me, coder: wire::Coder::new(e.n_embd / e.n_stream, e.n_stream)?, e, out, free: (0..o.seqs).rev().collect(), here: HashMap::new(),
                        waiting: VecDeque::new(), taken: vec![], reqs: BTreeMap::new(), paces: HashMap::new(), steps: 0, o };
     w.send(Out::Loaded((start, end), w.e.last));
     let mut ran = Instant::now();

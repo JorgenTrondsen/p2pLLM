@@ -1,7 +1,7 @@
 // p2p-test MODEL [CUT] [ROWS]: what a path relies on in our llama.cpp, on any model (random token ids, no tokenizer).
 // split: the model as two nodes, layers [0, CUT) and [CUT, n) (default: the middle), hidden states passed between them,
-//        against the whole model (its graph built anew every time): a prompt, then tokens, one or a few at a time; the
-//        logits must be the same bit for bit
+//        against the whole model (its graph built anew every time): a prompt, then tokens, one or a few at a time,
+//        and a second sequence after it; the logits must be the same bit for bit
 // tree:  random tree passes of ROWS rows (default 24) of three sequences together, any number of rows of each a batch, each
 //        row against its path run as a chain; after the first a path is kept and a second tree follows. Only as close as
 //        batch shapes allow: max diff of the logits, relative to their range
@@ -110,7 +110,6 @@ int main(int argc, char ** argv) {
 
     llama_model * model = load(argv[1], 0, -1, 0);
     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-    n_embd  = llama_model_n_embd(model);
     const int32_t cut = argc > 2 ? atoi(argv[2]) : llama_model_n_layer(model) / 2;
     const int     n   = argc > 3 ? atoi(argv[3]) : 24;
     setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
@@ -120,11 +119,17 @@ int main(int argc, char ** argv) {
 
     {
         llama_model   * ma = load(argv[1], 0, cut, gpu(1)), * mb = load(argv[1], cut, -1, gpu(2));
+        n_embd = llama_model_n_embd_inp(mb);
         llama_context * a  = context(ma, true, false), * b = context(mb, false, false);
         double d = 0;
         int32_t pos = 0;
-        for (size_t some : {24, 1, 1, 3, 2, 64, 64, 64, 64, 3, 1, 2}) {   // past 256 tokens the caches' views grow
+        for (size_t some : {24, 1, 1, 3, 2, 64, 64, 64, 64, 3, 1, 2, 0, 24, 1, 3}) {   // past 256 tokens the caches' views grow
             if (!a || !b) break;
+            if (some == 0) {   // the sequence ends, another takes its place
+                for (llama_context * c : {a, b, whole}) llama_memory_seq_rm(llama_get_memory(c), 0, -1, -1);
+                pos = 0;
+                continue;
+            }
             if (llama_model_rope_type(model) == LLAMA_ROPE_TYPE_NONE && pos + (int32_t) some > llama_model_n_ctx_train(model)) break;
             const auto   toks = chain(random_ids(some), pos);
             pos += (int32_t) some;
@@ -148,7 +153,7 @@ int main(int argc, char ** argv) {
     double d = 0;
     std::vector<ids> kept;
     for (int32_t q = 0; q < 3; q++) {
-        kept.push_back(random_ids(20 + 4*q));
+        kept.push_back(random_ids(60 - 4*q));   // the caches' views grow during the test
         run(tree, chain(kept[q], 0, q, true));
         ok = llama_memory_seq_tree_keep(mem, q, (1ull << kept[q].size()) - 1) && ok;
     }

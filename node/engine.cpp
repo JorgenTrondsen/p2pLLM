@@ -83,9 +83,9 @@ static bool load(p2p_engine * e, const char * model, int32_t layer_start, int32_
     e->model = llama_model_load_from_file(model, mp);
     if (!e->model) return false;
     e->vocab    = llama_model_get_vocab(e->model);
-    e->n_embd   = llama_model_n_embd(e->model);
-    e->n_embd_h = llama_model_n_embd_out(e->model);
     e->first    = layer_start == 0;
+    e->n_embd   = e->first ? llama_model_n_embd_out(e->model) : llama_model_n_embd_inp(e->model);
+    e->n_embd_h = llama_model_n_embd_nextn(e->model);
     e->last     = layer_end < 0 || layer_end >= llama_model_n_layer(e->model);
 
     llama_context_params cp = llama_context_default_params();
@@ -111,8 +111,7 @@ static bool load(p2p_engine * e, const char * model, int32_t layer_start, int32_
     }
     cp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
     cp.ctx_other = e->ctx;
-    cp.rs_tree   = false;
-    cp.n_rs_seq  = 0;
+    cp.n_rs_seq  = 0;     // the MTP layers have no recurrent state
     e->dft = llama_init_from_model(e->model, cp);
     if (!e->dft || !llama_set_sampler(e->dft, -1, e->pick_dft = picker(2 * TREE_K))) return false;
     llama_set_embeddings_nextn(e->ctx, true, false);   // every row's, for the drafter's catch-up
@@ -151,6 +150,7 @@ void p2p_engine_close(p2p_engine * e) {
 }
 
 int32_t p2p_engine_n_embd (const p2p_engine * e) { return e->n_embd; }
+int32_t p2p_engine_n_stream(const p2p_engine * e) { return e->n_embd / llama_model_n_embd(e->model); }
 int32_t p2p_engine_n_draft(const p2p_engine * e) { return e->n_draft; }
 bool    p2p_engine_first  (const p2p_engine * e) { return e->first; }
 bool    p2p_engine_last   (const p2p_engine * e) { return e->last; }

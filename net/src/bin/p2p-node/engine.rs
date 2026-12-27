@@ -29,6 +29,7 @@ extern "C" {
                        n_tree: i32) -> *mut Raw;
     fn p2p_engine_close(e: *mut Raw);
     fn p2p_engine_n_embd(e: *const Raw) -> i32;
+    fn p2p_engine_n_stream(e: *const Raw) -> i32;
     fn p2p_engine_n_draft(e: *const Raw) -> i32;
     fn p2p_engine_first(e: *const Raw) -> bool;
     fn p2p_engine_last(e: *const Raw) -> bool;
@@ -46,6 +47,7 @@ extern "C" {
 pub struct Engine {
     raw: *mut Raw,
     pub n_embd: usize,
+    pub n_stream: usize,
     /// how deep the head drafts (0: it doesn't)
     pub n_draft: usize,
     pub first: bool,
@@ -67,6 +69,7 @@ impl Engine {
             Ok(Engine {
                 raw,
                 n_embd: p2p_engine_n_embd(raw) as usize,
+                n_stream: p2p_engine_n_stream(raw) as usize,
                 n_draft: p2p_engine_n_draft(raw) as usize,
                 first: p2p_engine_first(raw),
                 last: p2p_engine_last(raw),

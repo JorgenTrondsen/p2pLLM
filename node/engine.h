@@ -20,7 +20,8 @@ p2p_engine * p2p_engine_open(const char * model, int32_t layer_start, int32_t la
                              int32_t n_ctx_seq, int32_t n_draft, int32_t n_tree);
 void p2p_engine_close(p2p_engine * e);
 
-int32_t p2p_engine_n_embd (const p2p_engine * e);
+int32_t p2p_engine_n_embd (const p2p_engine * e);    // values of a hidden state between nodes
+int32_t p2p_engine_n_stream(const p2p_engine * e);   // streams they are side by side (Qwen4: 4), 1 on most models
 int32_t p2p_engine_n_draft(const p2p_engine * e);    // how deep the last range drafts (0: it doesn't)
 bool    p2p_engine_first  (const p2p_engine * e);    // holds layer 0: takes token ids
 bool    p2p_engine_last   (const p2p_engine * e);    // holds the output: gives tokens
