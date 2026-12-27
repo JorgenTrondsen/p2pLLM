@@ -76,8 +76,16 @@ async fn to_next(mut control: libp2p_stream::Control, p: PeerId, mut rx: mpsc::U
         // since when the frames waiting there have seen none computed
         let (mut sent, mut since) = (0u64, Instant::now());
         loop {
-            let waiting = sent > *took.borrow_and_update();
+            let waiting = sent > *took.borrow();
             tokio::select! {
+                biased; // the news first: on a full link there's always a frame to write
+                r = took.changed() => {
+                    if r.is_err() {
+                        break;
+                    }
+                    since = Instant::now();
+                }
+                _ = tokio::time::sleep_until(since + TAKE_WAIT), if waiting => break,
                 f = rx.recv() => {
                     let Some(f) = f else { return };
                     if !waiting {
@@ -88,13 +96,6 @@ async fn to_next(mut control: libp2p_stream::Control, p: PeerId, mut rx: mpsc::U
                         break;
                     }
                 }
-                r = took.changed() => {
-                    if r.is_err() {
-                        break;
-                    }
-                    since = Instant::now();
-                }
-                _ = tokio::time::sleep_until(since + TAKE_WAIT), if waiting => break,
             }
         }
     }
