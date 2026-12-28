@@ -1,8 +1,9 @@
-# local data: experiment runs, models, caches, drafts
+# local data: experiment runs, models, caches, drafts, master thesis
 runs/
 .cache/
 p2pLLM_draft/
 *.gguf
+Decentralized_Inference_System/
 
 # builds: CMake (build/, build-cpu/, ...), Cargo
 build*/

@@ -141,6 +141,23 @@ NODES=8 BLOCK="1-2 c-3" scripts/net.sh model.gguf 16,32,48 runs/node/block
 cargo test --release --lib --manifest-path net/Cargo.toml -- --nocapture
 ```
 
+## Train a drafter
+
+A model's MTP drafter guesses more tokens right once it has learned from the model's own answers: `train/` does that for any
+model that Transformers (5.27 or later) and llama.cpp both know with one MTP layer, sparse, dense or with several streams. It
+needs a file of prompts like those the model will get, the model as GGUF, and its original checkpoint for the drafter's
+weights. The nodes run the new file as they ran the old one, with the same memory.
+
+```bash
+python train/prompts.py CHECKPOINT prompts.jsonl > prompts.txt      # a line each: {"prompt": "..", "enable_thinking": false}
+CUDA_VISIBLE_DEVICES=0 build/p2p-record model.gguf prompts.txt records.0 0/2 &      # the model answers, a share on each GPU
+CUDA_VISIBLE_DEVICES=1 build/p2p-record model.gguf prompts.txt records.1 1/2 & wait
+torchrun --nproc-per-node 2 train/train.py CHECKPOINT drafter records.*
+python train/merge.py drafter model.gguf model-tuned.gguf
+```
+
+## Code
+
 | Path | |
 |---|---|
 | `net/src/bin/p2p-bootstrap.rs`, `net/src/layout.rs` | The delegator: joining, requests and lost nodes, the relay; which node holds which layers, and the paths |
@@ -148,6 +165,7 @@ cargo test --release --lib --manifest-path net/Cargo.toml -- --nocapture
 | `net/src/bin/p2p-client.rs` | Sends prompts to the bootstrap, takes the head's tokens, times each request |
 | `net/src/proto.rs`, `net/src/wire.rs`, `net/src/swarm.rs` | Messages and frames; hidden states' formats and coding; the libp2p swarm every peer runs and its direct links |
 | `node/engine.cpp`, `node/test.cpp` | The C API over llama.cpp; the test of what a path relies on in it |
+| `train/` | Training a model's drafter on its own answers: recording them, the training, and the new model file |
 | `third_party/llama.cpp` | Our fork (branch `p2p`): layer ranges, tree passes of any requests together (linear attention over trees as its own op), one sampler for all requests, graphs reused at other sizes, no CUDA stack reserved |
 | `scripts/net.sh`, `scripts/link.c` | A network on one machine's GPUs; its links: delay, bandwidth, pairs that can't link |
 | `scripts/archs.sh` | The test on every architecture |

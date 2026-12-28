@@ -20,3 +20,8 @@ target_include_directories(p2p-test PRIVATE third_party/llama.cpp/src)     # lla
 add_library(p2p-engine SHARED node/engine.cpp)
 target_link_libraries(p2p-engine PRIVATE llama)
 target_include_directories(p2p-engine PUBLIC node PRIVATE third_party/llama.cpp/src)
+
+# what a drafter learns from: a model's own answers (train/)
+add_executable(p2p-record train/record.cpp)
+target_link_libraries(p2p-record PRIVATE llama)
+target_include_directories(p2p-record PRIVATE third_party/llama.cpp/src)
