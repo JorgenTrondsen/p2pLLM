@@ -1,14 +1,14 @@
-//! How hidden states travel between nodes: in even steps, 1/11 of a row's median value each (about 1/16 of its standard
-//! deviation), a byte a value, Huffman-coded by zstd: 6.4 bits a value on Qwen3.8's states, where llama.cpp has f32. A value of
+//! How hidden states travel between nodes: in even steps, 5.5 to a row's median value (a step is about 1/8 of its standard
+//! deviation), a byte a value, Huffman-coded by zstd: 5.4 bits a value on Qwen3.8's states, where llama.cpp has f32. A value of
 //! 127 steps or more takes a byte more, the few over 382 go as bf16. Or exactly, as they are. The bytes: the coded part's size
 //! (u32), each row's step (f32), what the large values take more, the coded part. A state of several streams (Qwen4) is a row
 //! a stream here, as their sizes differ.
 use anyhow::{ensure, Context};
 use zstd::zstd_safe::{CParameter, ParamSwitch};
 
-/// Steps to a row's median value. Through 32 nodes Qwen3.8's likeliest token changes for 0.69% of the tokens: for 0.46% with
-/// twice as many, 0.33% with bf16, 0.71% with 8-bit weights
-const STEPS: f32 = 11.0;
+/// Steps to a row's median value. Through 32 nodes Qwen3.8's likeliest token changes for 1.2% of the tokens: for 0.7% with
+/// twice as many or with 8-bit weights, 0.3% with bf16
+const STEPS: f32 = 5.5;
 /// The byte of a value of 127 to 382 steps, above and below 0: a second one has those over 127
 const UP: u8 = 127;
 const DOWN: u8 = -127i8 as u8;

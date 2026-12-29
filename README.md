@@ -81,11 +81,11 @@ likelier guesses go, until hardly any rows queue, and less likely ones again whe
 easy to guess then sends more rows than one whose aren't. It needs no settings: it finds what the path takes, whether its
 links or its GPUs are the limit.
 
-**Hidden states go small.** llama.cpp keeps them in f32. A node sends each value as a number of even steps, 11 to its row's
-median value, Huffman-coded by zstd: about 6.5 bits a value instead of 32. A value of 127 steps or more takes a byte more,
-the few over 382 go as bf16. The rounding changes the model's likeliest next token about as often as 8-bit weights do. Where
-the state is several streams (Qwen4), each has its own steps. `--wire f32` sends the states exactly, and a path gives the
-whole model's tokens, but for near ties: how many rows run together depends on timing.
+**Hidden states go small.** llama.cpp keeps them in f32. A node sends each value as a number of even steps, 5.5 to its row's
+median value, Huffman-coded by zstd: about 5.4 bits a value instead of 32. A value of 127 steps or more takes a byte more,
+the few over 382 go as bf16. The rounding changes the model's likeliest next token a bit less than twice as often as
+8-bit weights do. Where the state is several streams (Qwen4), each has its own steps. `--wire f32` sends the states exactly,
+and a path gives the whole model's tokens, but for near ties: how many rows run together depends on timing.
 
 **Links are direct.** Peers have libp2p identities and talk over QUIC or TCP (Noise, yamux). Every node also listens
 through the bootstrap's relay and gives that address with its others when it joins. A node dials those it's told to link to at
