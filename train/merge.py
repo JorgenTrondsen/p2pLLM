@@ -19,11 +19,9 @@ pointer, integer = ctypes.c_void_p, ctypes.c_int64
 ggml.ggml_quantize_chunk.argtypes = [ctypes.c_int, pointer, pointer, integer, integer, integer, pointer]
 
 
-def quantize(tensor, to):
-    """a tensor's data in another type"""
-    if tensor.tensor_type == to or len(tensor.shape) < 2:
-        return tensor.data, tensor.tensor_type
-    x = np.ascontiguousarray(quants.dequantize(tensor.data, tensor.tensor_type), np.float32)
+def quantize(x, to):
+    """an array of floats in one of ggml's types"""
+    x = np.ascontiguousarray(x, np.float32)
     rows, width = x.size // x.shape[-1], x.shape[-1]
     out = np.empty(quants.quant_shape_to_byte_shape(x.shape, to), np.uint8)
     step = -(-rows // 64)
@@ -33,7 +31,23 @@ def quantize(tensor, to):
 
     with ThreadPoolExecutor(16) as pool:
         list(pool.map(part, range(0, rows, step)))
-    return out, to
+    return out
+
+
+def rounded(x, to):
+    """an array of floats as they are once stored in one of ggml's types"""
+    data, out = quantize(x, to), np.empty(x.shape, np.float32)
+    back = ggml["dequantize_row_q" + to.name[1:]]
+    back.argtypes, back.restype = [pointer, pointer, integer], None
+    back(data.ctypes.data, out.ctypes.data, x.size)
+    return out
+
+
+def convert(tensor, to):
+    """a tensor's data in another type; vectors stay as they are"""
+    if tensor.tensor_type == to or len(tensor.shape) < 2:
+        return tensor.data, tensor.tensor_type
+    return quantize(quants.dequantize(tensor.data, tensor.tensor_type), to), to
 
 
 def main():
@@ -45,8 +59,8 @@ def main():
     a = a.parse_args()
     with tempfile.TemporaryDirectory(dir=a.out.parent) as tmp:
         file = Path(tmp, "drafter.gguf")
-        convert = ROOT / "third_party/llama.cpp/convert_hf_to_gguf.py"
-        subprocess.run([sys.executable, convert, a.drafter, "--mtp", "--outtype", "bf16", "--outfile", file], check=True)
+        converter = ROOT / "third_party/llama.cpp/convert_hf_to_gguf.py"
+        subprocess.run([sys.executable, converter, a.drafter, "--mtp", "--outtype", "bf16", "--outfile", file], check=True)
         model, drafter = GGUFReader(a.model), GGUFReader(file)
         arch = model.fields["general.architecture"].contents()
         value = lambda f, key: f.fields[f"{arch}.{key}"].contents() if f"{arch}.{key}" in f.fields else 0
@@ -56,7 +70,10 @@ def main():
         old = {t.name: t.tensor_type for t in model.tensors if ours(t.name)}
         usual = old.get(f"blk.{layers}.nextn.eh_proj.weight", GGMLQuantizationType[a.type])
         tensors = [(t.name, t.data, t.tensor_type) for t in model.tensors if t.name not in old]
-        tensors += [(t.name, *quantize(t, old.get(t.name, usual))) for t in drafter.tensors if ours(t.name)]
+        for t in drafter.tensors:
+            if ours(t.name):        # the experts' router stays exact, as in llama.cpp's own files
+                to = old.get(t.name, t.tensor_type if "ffn_gate_inp" in t.name else usual)
+                tensors.append((t.name, *convert(t, to)))
 
         out = GGUFWriter(a.out, arch)
         for key, field in model.fields.items():

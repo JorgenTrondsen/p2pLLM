@@ -1,7 +1,8 @@
 """torchrun --nproc-per-node GPUS train.py MODEL OUT RECORDS..: trains the drafter of MODEL, a Hugging Face checkpoint with an
 MTP layer, on the answers p2p-record wrote down. From random places in them it guesses 16 tokens on, and learns the
-probabilities the model gave each next token; a guess counts by how likely those before it are to hold. OUT: a checkpoint
-of the drafter alone, at its best on answers held out"""
+probabilities the model gave each next token; a guess counts by how likely those before it are to hold. With --type it
+learns with its weights rounded as in the GGUF, so that it loses less there. OUT: a checkpoint of the drafter alone, at its
+best on answers held out"""
 import argparse
 import math
 import random
@@ -15,10 +16,12 @@ from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 
 from drafter import Drafter
+from merge import GGMLQuantizationType, rounded
 
 TOP = 32            # as in record.cpp
 HELD_OUT = 128      # texts to measure on
 FLOOR = 0.1         # the least a guess counts
+ROUND = 25          # steps before the rounding is worked out anew
 
 
 def record(width):
@@ -76,6 +79,19 @@ def chain(drafter, ahead, texts):
     return 1 + (sums[0] / sums[1]).item()
 
 
+@torch.no_grad()
+def rounding(exact, to):
+    """what rounding adds to each weight, worked out on the first GPU's computer for all"""
+    added = {}
+    for name, x in exact.items():
+        add = added[name] = torch.zeros_like(x)
+        if x.dim() > 1 and "gate.weight" not in name:       # vectors and the experts' router stay exact
+            if dist.get_rank() == 0:
+                add.copy_(torch.from_numpy(rounded(x.cpu().numpy(), to))).sub_(x)
+            dist.broadcast(add, 0)
+    return added
+
+
 def save(drafter, model, out):
     out.mkdir(parents=True, exist_ok=True)
     for file in Path(model).iterdir():      # its config and tokenizer, for the converter
@@ -95,6 +111,7 @@ def main():
     a.add_argument("--places", type=int, default=64, help="chains a text")
     a.add_argument("--ahead", type=int, default=16, help="guesses a chain")
     a.add_argument("--lr", type=float, default=2e-5)
+    a.add_argument("--type", help="the drafter's type in the GGUF, such as Q5_K")
     a = a.parse_args()
     dist.init_process_group("nccl")
     rank, ranks = dist.get_rank(), dist.get_world_size()
@@ -113,9 +130,19 @@ def main():
     say(f"{len(texts)} texts, {sum(map(len, texts))} tokens, {times:.1f} times over", flush=True)
 
     # the weights learn in 32 bits and run in 16
-    weights = [x for x in drafter.parameters() if x.requires_grad]
-    exact = [x.detach().float().clone() for x in weights]
-    optimizer = torch.optim.AdamW(exact, lr=a.lr, betas=(0.9, 0.95), fused=True)
+    weights = {name: x for name, x in drafter.named_parameters() if x.requires_grad}
+    exact = {name: x.detach().float().clone() for name, x in weights.items()}
+    added = dict.fromkeys(exact, 0)         # by the rounding
+
+    @torch.no_grad()
+    def put(added):
+        for name, x in weights.items():
+            x.copy_(exact[name] + added[name])
+
+    if a.type:
+        added = rounding(exact, GGMLQuantizationType[a.type])
+        put(added)
+    optimizer = torch.optim.AdamW(exact.values(), lr=a.lr, betas=(0.9, 0.95), fused=True)
     warm_up = min(100, a.steps // 10 + 1)
     schedule = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda i: min(1, (i + 1) / warm_up) * (0.55 + 0.45 * math.cos(math.pi * i / a.steps)))
@@ -131,20 +158,23 @@ def main():
         mine, order = order[:a.texts][rank::ranks], order[a.texts:]
         value = loss(drafter, a.ahead, *batch(mine, a.places, random.Random(step * ranks + rank)))
         value.backward()
-        for x, y in zip(exact, weights):
+        for x, y in zip(exact.values(), weights.values()):
             x.grad, y.grad = y.grad.float() / ranks, None
             dist.all_reduce(x.grad)
-        torch.nn.utils.clip_grad_norm_(exact, 1.0)
+        torch.nn.utils.clip_grad_norm_(exact.values(), 1.0)
         optimizer.step()
         schedule.step()
-        with torch.no_grad():
-            torch._foreach_copy_(weights, exact)
+        if a.type and (step % ROUND == 0 or step == a.steps):
+            added = rounding(exact, GGMLQuantizationType[a.type])
+        put(added)
         recent.append(value.item())
         if step % a.every == 0 or step == a.steps:
             now = chain(drafter, a.ahead, held_out)
             say(f"step {step}, {time.time() - start:.0f} s: loss {np.mean(recent):.3f}, a chain: {now:.3f} tokens", flush=True)
             if now > best and rank == 0:
+                put(dict.fromkeys(exact, 0))        # merge.py rounds them itself
                 save(drafter, a.model, a.out)
+                put(added)
             best, recent = max(best, now), []
     dist.destroy_process_group()
 

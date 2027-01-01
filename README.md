@@ -147,13 +147,14 @@ cargo test --release --lib --manifest-path net/Cargo.toml -- --nocapture
 A model's MTP drafter guesses more tokens right once it has learned from the model's own answers: `train/` does that for any
 model that Transformers (5.27 or later) and llama.cpp both know with one MTP layer, sparse, dense or with several streams. It
 needs a file of prompts like those the model will get, the model as GGUF, and its original checkpoint for the drafter's
-weights. The nodes run the new file as they ran the old one, with the same memory.
+weights. `--type` names the type the drafter has in that GGUF: it then learns with its weights rounded that way, and keeps what
+it learned in the file. The nodes run the new file as they ran the old one, with the same memory.
 
 ```bash
 python train/prompts.py CHECKPOINT prompts.jsonl > prompts.txt      # a line each: {"prompt": "..", "enable_thinking": false}
 CUDA_VISIBLE_DEVICES=0 build/p2p-record model.gguf prompts.txt records.0 0/2 &      # the model answers, a share on each GPU
 CUDA_VISIBLE_DEVICES=1 build/p2p-record model.gguf prompts.txt records.1 1/2 & wait
-torchrun --nproc-per-node 2 train/train.py CHECKPOINT drafter records.*
+torchrun --nproc-per-node 2 train/train.py CHECKPOINT drafter records.* --type Q5_K
 python train/merge.py drafter model.gguf model-tuned.gguf
 ```
 
