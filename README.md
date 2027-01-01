@@ -26,7 +26,8 @@ any node holding the next. To know who is near whom without linking everyone to 
 far apart from each other: every node that joins measures its delay to them, then to the 12 nodes that look closest. Two nodes about
 as far from each reference are near each other, so the delays show where a node is, its provider's routes included.
 
-A new node gets the range that makes the fastest path through it, less so the more nodes near it hold that range already. So nodes
+A new node gets the range that makes the fastest path through it, less so the more nodes near it hold that range already, and never
+one held by over 2 more nodes than the rarest is: else few would hold some where nodes are far from each other. So nodes
 in one place (a city, a provider there) first hold a stretch of the layers, then more of them, and from as many nodes as there are
 ranges on all: the network starts as one group and splits into one for each place, whose paths leave it only when it's full. A node without
 requests moves to a range with fewer holders if that makes the path through it at least 5% faster; the first nodes wait until there's

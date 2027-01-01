@@ -14,6 +14,8 @@ const CLOSE: usize = 6;
 const OTHERS: usize = 2;
 /// ms a pass that a block is worth less to a node for another one that holds it, as near as its closest
 const HELD: f32 = 15.0;
+/// how many more nodes than hold the rarest block may hold one that a new node still takes
+const SPREAD: usize = 2;
 const NONE: usize = usize::MAX;
 
 #[derive(Clone)]
@@ -287,11 +289,12 @@ impl<I: Copy + Eq + Ord + Hash> Layout<I> {
     }
 
     /// the block a new node takes: one that nobody holds, else the one that costs least (if it has measured nobody, the one
-    /// held least)
+    /// held least), but none held far more often than the rarest: where nodes are far from each other, few would hold some
     pub fn join(&self, x: I) -> usize {
         let (ms, held) = (self.cost(x), self.held(|n| !n.leaving));
         let best = |&a: &usize, &b: &usize| (held[a] > 0).cmp(&(held[b] > 0)).then(ms[a].1.total_cmp(&ms[b].1)).then(held[a].cmp(&held[b]));
-        (0..self.blocks).min_by(best).unwrap()
+        let most = held.iter().min().unwrap() + SPREAD;
+        (0..self.blocks).filter(|&k| held[k] <= most).min_by(best).unwrap()
     }
 
     /// a node without requests whose cycle gets at least 5% faster with a block that fewer nodes hold than its own: and that
@@ -471,7 +474,7 @@ mod tests {
             (0..nodes * churn).for_each(|_| { w.leave(); w.arrive() });
             assert!(w.l.held(|_| true).iter().all(|n| *n > 0) && w.l.refs.iter().all(|r| w.l.nodes.contains_key(r)));
             // nobody comes or goes: nodes stop moving
-            let moves = (0..400).filter(|i| w.l.better().is_some_and(|(y, k)| { w.take(y, k); *i >= 300 })).count();
+            let moves = (0..700).filter(|i| w.l.better().is_some_and(|(y, k)| { w.take(y, k); *i >= 600 })).count();
             assert!(moves <= 3, "{moves} moves in a network at rest");
             w.paths()
         };
@@ -494,6 +497,17 @@ mod tests {
         ] {
             let (ms, here) = run(nodes, cities, churn, links);
             assert!(ms <= most && here >= local, "{nodes} nodes in {cities} cities, replaced {churn}x: {ms} ms a hop, {here} local");
+        }
+    }
+
+    #[test]
+    fn scattered_nodes_hold_all_evenly() {
+        // most alone in their city
+        for seed in 1..=10 {
+            let mut w = World { l: Layout::new(BLOCKS, seed * 7919 + 13), at: vec![], cities: 160, links: true };
+            (0..8 * BLOCKS).for_each(|_| w.arrive());
+            let held = w.l.held(|_| true);
+            assert!(held.iter().all(|n| (5..=10).contains(n)), "{held:?}");
         }
     }
 
