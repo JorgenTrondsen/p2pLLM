@@ -8,7 +8,7 @@ use std::{
 
 use libp2p::PeerId;
 use p2p::{
-    proto::{Data, Frame, Rows, Tree},
+    proto::{Frame, Rows, Tree},
     wire,
 };
 use tokio::sync::mpsc;
@@ -94,7 +94,7 @@ struct Req {
     /// frames sent; rows in since, by frame, their hidden states still packed; rows of a decided pass still to come round
     n: u32,
     wait: usize,
-    came: VecDeque<(usize, Data)>,
+    came: VecDeque<(usize, bool, Vec<u8>)>,
     skip: usize,
     /// when the pass's root left; whether there's more of it to draft
     sent: Option<Instant>,
@@ -177,6 +177,8 @@ struct Work {
     e: Engine,
     o: Opts,
     me: PeerId,
+    /// the layer after its last
+    end: i32,
     coder: wire::Coder,
     out: mpsc::UnboundedSender<Out>,
     free: Vec<i32>,
@@ -233,10 +235,13 @@ impl Work {
         let (req, n) = (r.req, r.n);
         let of = |f: fn(&Row) -> i32| rows.iter().map(f).collect::<Vec<i32>>();
         let tree = (rows[0].row >= 0).then(|| Tree { row0: rows[0].row, par: of(|r| r.par), keep });
-        let f = Rows { req, n, pos: of(|r| r.pos), tree, data: Data::Ids(of(|r| r.id)) };
+        let mut f = Rows { req, n, pos: of(|r| r.pos), tree, ids: vec![], exact: self.o.exact, bytes: vec![] };
         if self.e.first {
             self.rows(f);
         } else {
+            let ids = of(|r| r.id);
+            f.bytes = self.coder.encode(&self.e.embed(&ids)?, f.exact);
+            f.ids = if self.e.n_ids > 0 { ids } else { vec![] };
             self.send(Out::Next(self.here[&req].next, Frame::Rows(f)));
         }
         Ok(())
@@ -250,7 +255,7 @@ impl Work {
             r.skip -= n;
         } else {
             r.wait += n;
-            r.came.push_back((n, f.data));
+            r.came.push_back((n, f.exact, f.bytes));
         }
     }
 
@@ -296,15 +301,10 @@ impl Work {
             if let Some(t) = f.tree.as_ref().filter(|t| t.keep != 0) {
                 self.e.keep(seq, t.keep)?;
             }
-            let mut ids = &[][..];
-            match &f.data {
-                Data::Ids(v) => ids = v,
-                Data::Hidden { exact, bytes } => hidden.extend(self.coder.decode(bytes, f.pos.len(), *exact)?),
-            }
-            anyhow::ensure!(self.e.first != ids.is_empty(), "rows reached the wrong node");
+            hidden.extend(self.coder.decode(&f.bytes, f.pos.len() * self.e.n_in / self.e.n_embd, f.exact)?);
             rows.extend(f.pos.iter().enumerate().map(|(i, &pos)| {
                 let (row, par) = f.tree.as_ref().map_or((-1, -1), |t| (t.row0 + i as i32, t.par[i]));
-                Row { seq, id: ids.get(i).copied().unwrap_or(0), pos, row, par, pick: 0 }
+                Row { seq, id: f.ids.get(i).copied().unwrap_or(0), pos, row, par, pick: 0 }
             }));
             frames.push(f);
         }
@@ -316,11 +316,12 @@ impl Work {
         tracing::debug!(frames = frames.len(), n = rows.len(), run_ms = 1e3 * t.elapsed().as_secs_f64(), "ran");
         let mut out = &out[..];
         for f in frames {
-            let (mine, rest) = out.split_at(f.pos.len() * self.e.n_embd);
+            let (mine, rest) = out.split_at(f.pos.len() * self.e.n_out);
             out = rest;
             let Some(next) = self.here.get(&f.req).map(|h| h.next) else { continue };
-            let data = Data::Hidden { exact: self.o.exact, bytes: self.coder.encode(mine, self.o.exact) };
-            self.send(Out::Next(next, Frame::Rows(Rows { data, ..f })));
+            let ids = if self.end < self.e.n_ids { f.ids } else { vec![] };
+            let (exact, bytes) = (self.o.exact, self.coder.encode(mine, self.o.exact));
+            self.send(Out::Next(next, Frame::Rows(Rows { ids, exact, bytes, ..f })));
         }
         Ok(())
     }
@@ -346,9 +347,9 @@ impl Work {
         let (mut rows, mut hidden, mut parts) = (vec![], vec![], vec![]);
         for (&seq, r) in self.reqs.iter_mut().filter(|(s, _)| decided.iter().all(|d| d.0 != **s)) {
             let (most, mut n) = ((ROWS - rows.len()).min(self.o.tree as usize), 0);
-            while let Some((k, data)) = r.came.pop_front_if(|f| n + f.0 <= most) {
-                if let Data::Hidden { exact, bytes } = data {
-                    hidden.extend(self.coder.decode(&bytes, k, exact)?);
+            while let Some((k, exact, bytes)) = r.came.pop_front_if(|f| n + f.0 <= most) {
+                if !self.e.first {
+                    hidden.extend(self.coder.decode(&bytes, k * self.e.n_in / self.e.n_embd, exact)?);
                 }
                 n += k;
             }
@@ -523,7 +524,7 @@ impl Work {
 pub fn run(o: Opts, me: PeerId, start: i32, end: i32, rx: std_mpsc::Receiver<In>, out: mpsc::UnboundedSender<Out>, runs: &AtomicU64) -> anyhow::Result<()> {
     let e = Engine::open(&o, start, end)?;
     tracing::info!(first = e.first, head = e.last, drafts = e.n_draft, "layers [{start}, {end}) loaded");
-    let mut w = Work { me, coder: wire::Coder::new(e.n_embd / e.n_stream, e.n_stream)?, e, out, free: (0..o.seqs).rev().collect(), here: HashMap::new(),
+    let mut w = Work { me, end, coder: wire::Coder::new(e.n_embd)?, e, out, free: (0..o.seqs).rev().collect(), here: HashMap::new(),
                        waiting: VecDeque::new(), taken: vec![], reqs: BTreeMap::new(), paces: HashMap::new(), steps: 0, o };
     w.send(Out::Loaded((start, end), w.e.last));
     let mut ran = Instant::now();

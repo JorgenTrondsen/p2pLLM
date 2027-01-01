@@ -29,11 +29,14 @@ extern "C" {
                        n_tree: i32) -> *mut Raw;
     fn p2p_engine_close(e: *mut Raw);
     fn p2p_engine_n_embd(e: *const Raw) -> i32;
-    fn p2p_engine_n_stream(e: *const Raw) -> i32;
+    fn p2p_engine_n_in(e: *const Raw) -> i32;
+    fn p2p_engine_n_out(e: *const Raw) -> i32;
+    fn p2p_engine_n_ids(e: *const Raw) -> i32;
     fn p2p_engine_n_draft(e: *const Raw) -> i32;
     fn p2p_engine_first(e: *const Raw) -> bool;
     fn p2p_engine_last(e: *const Raw) -> bool;
     fn p2p_engine_run(e: *mut Raw, n: i32, rows: *const Row, hidden: *const f32, out: *mut f32) -> i32;
+    fn p2p_engine_embed(e: *const Raw, n: i32, ids: *const i32, out: *mut f32) -> i32;
     fn p2p_engine_keep(e: *mut Raw, seq: i32, rows: u64) -> i32;
     fn p2p_engine_head_run(e: *mut Raw, n: i32, rows: *const Row, hidden: *const f32, picks: *mut i32) -> i32;
     fn p2p_engine_head_keep(e: *mut Raw, n_seqs: i32, seqs: *const i32, rows: *const u64) -> i32;
@@ -46,15 +49,19 @@ extern "C" {
 
 pub struct Engine {
     raw: *mut Raw,
+    /// values of a hidden state (of each stream), and of all that a row comes with and goes on with
     pub n_embd: usize,
-    pub n_stream: usize,
+    pub n_in: usize,
+    pub n_out: usize,
+    /// layers that rows go through with their token ids
+    pub n_ids: i32,
     /// how deep the head drafts (0: it doesn't)
     pub n_draft: usize,
     pub first: bool,
     pub last: bool,
 }
 
-/// hidden states beside a call's rows: none (empty) where they have ids
+/// hidden states beside a call's rows: none (empty) on a one-node path
 fn states(h: &[f32]) -> *const f32 {
     if h.is_empty() { std::ptr::null() } else { h.as_ptr() }
 }
@@ -69,7 +76,9 @@ impl Engine {
             Ok(Engine {
                 raw,
                 n_embd: p2p_engine_n_embd(raw) as usize,
-                n_stream: p2p_engine_n_stream(raw) as usize,
+                n_in: p2p_engine_n_in(raw) as usize,
+                n_out: p2p_engine_n_out(raw) as usize,
+                n_ids: p2p_engine_n_ids(raw),
                 n_draft: p2p_engine_n_draft(raw) as usize,
                 first: p2p_engine_first(raw),
                 last: p2p_engine_last(raw),
@@ -77,12 +86,20 @@ impl Engine {
         }
     }
 
-    /// a node before the last: run rows of any sequences, up to ROWS, with their ids (first node) or hidden states (n_embd a
-    /// row); the hidden states after the range
+    /// a node before the last: run rows of any sequences, up to ROWS, from their hidden states before the range (n_in a row);
+    /// those after it (n_out a row)
     pub fn run(&mut self, rows: &[Row], hidden: &[f32]) -> anyhow::Result<Vec<f32>> {
-        let mut out = vec![0f32; rows.len() * self.n_embd];
+        let mut out = vec![0f32; rows.len() * self.n_out];
         let rc = unsafe { p2p_engine_run(self.raw, rows.len() as i32, rows.as_ptr(), states(hidden), out.as_mut_ptr()) };
         anyhow::ensure!(rc == 0, "{} rows failed ({rc})", rows.len());
+        Ok(out)
+    }
+
+    /// the head: the embeddings of tokens (n_out each), for the first node
+    pub fn embed(&self, ids: &[i32]) -> anyhow::Result<Vec<f32>> {
+        let mut out = vec![0f32; ids.len() * self.n_out];
+        let rc = unsafe { p2p_engine_embed(self.raw, ids.len() as i32, ids.as_ptr(), out.as_mut_ptr()) };
+        anyhow::ensure!(rc == 0, "no embeddings of {} tokens", ids.len());
         Ok(out)
     }
 

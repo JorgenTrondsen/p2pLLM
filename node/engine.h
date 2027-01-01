@@ -20,13 +20,15 @@ p2p_engine * p2p_engine_open(const char * model, int32_t layer_start, int32_t la
                              int32_t n_ctx_seq, int32_t n_draft, int32_t n_tree);
 void p2p_engine_close(p2p_engine * e);
 
-int32_t p2p_engine_n_embd (const p2p_engine * e);    // values of a hidden state between nodes
-int32_t p2p_engine_n_stream(const p2p_engine * e);   // streams they are side by side (Qwen4: 4), 1 on most models
+int32_t p2p_engine_n_embd (const p2p_engine * e);    // values of a hidden state, of each of its streams
+int32_t p2p_engine_n_in   (const p2p_engine * e);    // values a row comes with: several streams side by side on some models (Qwen4: 4)
+int32_t p2p_engine_n_out  (const p2p_engine * e);    // values it goes on with: one stream to the first node, its token's embedding
+int32_t p2p_engine_n_ids  (const p2p_engine * e);    // rows go through this many layers with their token ids (Qwen4: 2, for its n-grams; else 0)
 int32_t p2p_engine_n_draft(const p2p_engine * e);    // how deep the last range drafts (0: it doesn't)
-bool    p2p_engine_first  (const p2p_engine * e);    // holds layer 0: takes token ids
-bool    p2p_engine_last   (const p2p_engine * e);    // holds the output: gives tokens
+bool    p2p_engine_first  (const p2p_engine * e);    // holds layer 0
+bool    p2p_engine_last   (const p2p_engine * e);    // holds the output and the token embeddings: gives tokens
 
-// A row of a call: token id (or a hidden state, given beside) of sequence seq at position pos. In a tree pass it's row
+// A row of a call: token id (and a hidden state, given beside) of sequence seq at position pos. In a tree pass it's row
 // `row` of seq's open one and continues its row par (-1: the pass's root; row 0 opens a pass); else row -1 (a prompt's, or
 // passes without drafting). pick: the last node gives the token it picks after it.
 typedef struct {
@@ -36,15 +38,18 @@ typedef struct {
 // The rows of a call, up to 64, are of any sequences, in any number each, a sequence's in order: of one
 // pass, or no pass and then, when drafting, no more than n_tree.
 
-// a node before the last: run n rows, their ids (first node) or the hidden states before the range (n x n_embd); out gets
-// those after it. 0 on success.
+// a node before the last: run n rows from their hidden states before the range (n x n_in; the first node: the tokens' embeddings);
+// out gets those after it (n x n_out). Their ids count only up to layer n_ids. 0 on success.
 int32_t p2p_engine_run(p2p_engine * e, int32_t n, const p2p_token * rows, const float * hidden, float * out);
 
 // a node before the last: close seq's open pass, its rows in the bit set rows (a path from row 0) stay, the others go. 0 on
 // success.
 int32_t p2p_engine_keep(p2p_engine * e, int32_t seq, uint64_t rows);
 
-// the last node: run n rows (their ids given too) and pick the token after those that want one (greedy) into picks (else
+// the last node: the embeddings of n tokens (n x n_out), for the first node. 0 on success.
+int32_t p2p_engine_embed(const p2p_engine * e, int32_t n, const int32_t * ids, float * out);
+
+// the last node: run n rows (as above; hidden NULL if it holds the whole model) and pick the token after those that want one (greedy) into picks (else
 // -1). 0 on success.
 int32_t p2p_engine_head_run(p2p_engine * e, int32_t n, const p2p_token * rows, const float * hidden, int32_t * picks);
 

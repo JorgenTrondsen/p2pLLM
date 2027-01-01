@@ -43,8 +43,9 @@ struct p2p_engine {
     llama_context     * ctx = nullptr, * dft = nullptr;   // the range's; the drafter's: the MTP layers, their own cache
     llama_batch_ext   * bt  = nullptr, * bx  = nullptr;   // their batches
     llama_sampler     * pick = nullptr, * pick_dft = nullptr;   // the last range picks on the GPU, not from logits here
-    int32_t n_embd = 0, n_embd_h = 0, n_draft = 0;
+    int32_t n_in = 0, n_out = 0, n_embd_h = 0, n_draft = 0;     // values of a row in and out, of the drafter's states
     bool    first = false, last = false;
+    bool    ids   = false;        // rows go in with a token id too: for layers that read them, and as layer 0's are text (any id)
     bool    tree  = false;        // every batch goes as rows of tree passes
 
     // a draft tree: its nodes, how many have run and how many are rows of the pass
@@ -84,9 +85,11 @@ static bool load(p2p_engine * e, const char * model, int32_t layer_start, int32_
     if (!e->model) return false;
     e->vocab    = llama_model_get_vocab(e->model);
     e->first    = layer_start == 0;
-    e->n_embd   = e->first ? llama_model_n_embd_out(e->model) : llama_model_n_embd_inp(e->model);
-    e->n_embd_h = llama_model_n_embd_nextn(e->model);
     e->last     = layer_end < 0 || layer_end >= llama_model_n_layer(e->model);
+    e->ids      = e->first || layer_start <= llama_model_layer_last_token(e->model);
+    e->n_in     = llama_model_n_embd_inp(e->model);
+    e->n_out    = e->last ? llama_model_n_embd(e->model) : llama_model_n_embd_out(e->model);
+    e->n_embd_h = llama_model_n_embd_nextn(e->model);
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx        = (uint32_t) (n_seq * n_ctx_seq);
@@ -149,8 +152,10 @@ void p2p_engine_close(p2p_engine * e) {
     delete e;
 }
 
-int32_t p2p_engine_n_embd (const p2p_engine * e) { return e->n_embd; }
-int32_t p2p_engine_n_stream(const p2p_engine * e) { return e->n_embd / llama_model_n_embd(e->model); }
+int32_t p2p_engine_n_embd (const p2p_engine * e) { return llama_model_n_embd(e->model); }
+int32_t p2p_engine_n_in   (const p2p_engine * e) { return e->n_in; }
+int32_t p2p_engine_n_out  (const p2p_engine * e) { return e->n_out; }
+int32_t p2p_engine_n_ids  (const p2p_engine * e) { return llama_model_layer_last_token(e->model) + 1; }
 int32_t p2p_engine_n_draft(const p2p_engine * e) { return e->n_draft; }
 bool    p2p_engine_first  (const p2p_engine * e) { return e->first; }
 bool    p2p_engine_last   (const p2p_engine * e) { return e->last; }
@@ -166,11 +171,13 @@ static int32_t decode(p2p_engine * e, int32_t n, const p2p_token * toks, const f
             t.row = plain[t.seq]++;
             t.par = t.row - 1;
         }
-        const int32_t idx = hidden ? llama_batch_ext_add_embd(e->bt, t.seq, {hidden + (size_t) i * e->n_embd, 1, (size_t) e->n_embd})
-                                   : llama_batch_ext_add_token(e->bt, t.seq, t.id);
+        const llama_embd h = {hidden ? hidden + (size_t) i * e->n_in : nullptr, 1, (size_t) e->n_in};
+        const bool ids = !hidden || e->ids;
+        const int32_t idx = ids ? llama_batch_ext_add_token(e->bt, t.seq, t.id) : llama_batch_ext_add_embd(e->bt, t.seq, h);
         // a hidden state between nodes is a text token's: on M-RoPE models a token's positions, [p, p, p, 0]
         const llama_pos p[4] = {t.pos, t.pos, t.pos, 0};
-        if (idx < 0 || !llama_batch_ext_set_pos(e->bt, idx, p) || !set_output(e->bt, idx, !e->last || t.pick) ||
+        if (idx < 0 || (ids && hidden && !llama_batch_ext_set_embd_token(e->bt, idx, h)) ||
+            !llama_batch_ext_set_pos(e->bt, idx, p) || !set_output(e->bt, idx, !e->last || t.pick) ||
             (t.row >= 0 && !llama_batch_ext_set_tree(e->bt, idx, t.row, t.par))) {
             fprintf(stderr, "p2p_engine: batch row %d refused (seq %d, pos %d)\n", i, t.seq, t.pos);
             return -1;
@@ -191,9 +198,13 @@ static int32_t decode(p2p_engine * e, int32_t n, const p2p_token * toks, const f
 int32_t p2p_engine_run(p2p_engine * e, int32_t n, const p2p_token * toks, const float * hidden, float * out) {
     const int32_t rc = decode(e, n, toks, hidden);
     for (int32_t i = 0; i < n && rc == 0; i++) {
-        std::copy_n(llama_get_embeddings_ith(e->ctx, i), e->n_embd, out + (size_t) i * e->n_embd);
+        std::copy_n(llama_get_embeddings_ith(e->ctx, i), e->n_out, out + (size_t) i * e->n_out);
     }
     return rc;
+}
+
+int32_t p2p_engine_embed(const p2p_engine * e, int32_t n, const int32_t * ids, float * out) {
+    return llama_model_get_tok_embd_rows(e->model, ids, n, out) > 0 ? 0 : -1;
 }
 
 int32_t p2p_engine_keep(p2p_engine * e, int32_t seq, uint64_t rows) {

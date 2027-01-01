@@ -76,15 +76,12 @@ pub struct Rows {
     pub n: u32,
     pub pos: Vec<i32>,
     pub tree: Option<Tree>,
-    pub data: Data,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub enum Data {
-    /// head -> the first node: token ids
-    Ids(Vec<i32>),
-    /// node -> next: hidden states as wire codes them, in steps or exact
-    Hidden { exact: bool, #[serde(with = "serde_bytes")] bytes: Vec<u8> },
+    /// token ids, as far as layers read them: on Qwen4 to the node with its n-gram table (else none)
+    pub ids: Vec<i32>,
+    /// hidden states as wire codes them, in steps or exact; from the head to the first node: the tokens' embeddings
+    pub exact: bool,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 /// Rows row0.. of a tree pass: each row's parent (-1: the pass's root has none); and, on a pass's first rows, those of

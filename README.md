@@ -7,7 +7,7 @@ A model served by nodes far apart, each holding a few of its layers: llama.cpp c
 **Nodes hold layer ranges.** In our llama.cpp fork (`third_party/llama.cpp`, branch `p2p`) a model loads with
 `llama_model_params.layer_start` and `layer_end`, and only those layers' weights, KV cache and recurrent state are
 allocated. The other layers are *phantoms*: tensors with a shape and no data. The graph is built for the whole model as
-usual, then cut: layer `layer_start` reads the batch's embeddings (the previous node's hidden states), layer `layer_end`'s
+usual, then cut: layer `layer_start` reads the batch's embeddings (the previous node's hidden states; layer 0: the tokens'), layer `layer_end`'s
 input becomes the output, and every op that needs a phantom is dropped. `node/engine.cpp` wraps this in a small C API for
 the networking.
 
@@ -15,9 +15,9 @@ the networking.
 written for one model: `scripts/archs.sh` splits a tiny model of every architecture llama.cpp can make one of and compares it with
 the whole, bit for bit (141 of 158 the same, among them Qwen3.5, Qwen4, Llama, Gemma 3, DeepSeek-V3.2 and V4, GLM-5, Mistral, MiniMax
 and gpt-oss). Models whose later layers read other layers' outputs or their caches again are refused when they load (among them
-Kimi K3, DeepSeek-V4.1 and Gemma 4's small models). Layers that read the token ids must all be on the first node: Qwen4's second
-layer does, so its first cut is at layer 2 or later. It looks them up in an 11 GB table that stays in the file, which that node needs
-in free RAM or on a fast local disk: from a network drive it held the whole path up. Drafting needs a model with MTP layers and a
+Kimi K3, DeepSeek-V4.1 and Gemma 4's small models). Token ids go along as far as layers read them: Qwen4's second layer looks up the
+last two and three of them in an 11 GB table that stays in the file. Only the node with that layer holds it, and needs it in free
+RAM or on a fast local disk: from a network drive it held the whole path up. Drafting needs a model with MTP layers and a
 cache that can take draft trees (attention, Qwen3.5's linear attention, Qwen4's sparse attention); without, a path makes a token a
 pass.
 
@@ -38,8 +38,8 @@ of it: they time the new node, report it, and paths take it from then on. Connec
 
 **Each prompt gets its own path.** A client sends its prompt to the bootstrap, which picks a node for every range: the fastest
 way round, each node's requests counted in (0.1 ms each), none full. Its last node is the path's head: it holds the last
-layers and the output. It sends the path ahead of the prompt, so each node knows where the request's rows go next, then the
-prompt's ids to the node with the first layers; each node runs its layers and sends the hidden states to the next; back at
+layers, the output and the token embeddings. It sends the path ahead of the prompt, so each node knows where the request's rows go
+next, then the prompt's embeddings to the node with the first layers; each node runs its layers and sends the hidden states to the next; back at
 the head, it picks the token, sends it to the client and round again. The client links to the head directly and takes the
 tokens over a stream a request; a request whose client is gone stops. A token costs one link delay a node. Nodes run the rows
 of requests on different paths together.
@@ -50,7 +50,7 @@ with the tokens they have. These run as a prompt on a new path, which makes ever
 Nodes beat every 5 s; one that goes quiet for 15 s is forgotten. A node stopped with Ctrl-C takes no more requests and leaves
 once those it has are done. If the bootstrap goes, running answers go on, new ones wait for it.
 
-**Prompts go in pieces.** The head sends a prompt's ids in pieces of 8 rows, and every node
+**Prompts go in pieces.** The head sends a prompt in pieces of 8 rows, and every node
 sends a piece on as soon as it has run it. All nodes and links then work on a long prompt at once, so its first
 token costs one link delay per node plus a single pass of the prompt over one link, rather than the whole prompt's
 transfer at every hop. And other requests' passes wait for a small piece at most, not a whole prompt. A node that falls

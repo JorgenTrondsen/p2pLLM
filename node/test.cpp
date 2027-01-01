@@ -1,5 +1,6 @@
 // p2p-test MODEL [CUT] [ROWS]: what a path relies on in our llama.cpp, on any model (random token ids, no tokenizer).
-// split: the model as two nodes, layers [0, CUT) and [CUT, n) (default: the middle), hidden states passed between them,
+// split: the model as two nodes, layers [0, CUT) and [CUT, n) (default: the middle), the second one's token embeddings and then
+//        hidden states passed between them,
 //        against the whole model (its graph built anew every time): a prompt, then tokens, one or a few at a time,
 //        and a second sequence after it; the logits must be the same bit for bit
 // tree:  random tree passes of ROWS rows (default 24) of three sequences together, any number of rows of each a batch, each
@@ -24,7 +25,7 @@ struct token {
     int32_t id, pos, seq = 0, row = -1, par = -1;
 };
 
-static int n_vocab, n_embd;
+static int n_vocab;
 
 static llama_model * load(const char * path, int32_t start, int32_t end, int gpu) {
     llama_model_params mp = llama_model_default_params();
@@ -51,16 +52,17 @@ static llama_context * context(llama_model * m, bool hidden, bool tree) {
     return llama_init_from_model(m, cp);
 }
 
-// a batch, of token ids or hidden states h: each token's logits or hidden state
-static values run(llama_context * ctx, const std::vector<token> & toks, const values * h = nullptr, bool hidden = false) {
+// a batch, of token ids or hidden states h, or both: each token's logits or hidden state
+static values run(llama_context * ctx, const std::vector<token> & toks, const values * h = nullptr, bool ids = true, bool hidden = false) {
     llama_batch_ext * b = llama_batch_ext_init(ctx);
     const auto set_output = hidden ? llama_batch_ext_set_output_embd : llama_batch_ext_set_output_logits;
     bool ok = true;
     for (size_t i = 0; i < toks.size() && ok; i++) {
         const token & t = toks[i];
-        const int32_t x = h ? llama_batch_ext_add_embd(b, t.seq, {(*h)[i].data(), 1, (size_t) n_embd}) : llama_batch_ext_add_token(b, t.seq, t.id);
+        const llama_embd e = {h ? (*h)[i].data() : nullptr, 1, h ? (*h)[i].size() : 0};
+        const int32_t x = ids ? llama_batch_ext_add_token(b, t.seq, t.id) : llama_batch_ext_add_embd(b, t.seq, e);
         const llama_pos p[4] = {t.pos, t.pos, t.pos, 0};
-        ok = x >= 0 && llama_batch_ext_set_pos(b, x, p) && set_output(b, x, true) &&
+        ok = x >= 0 && (!ids || !h || llama_batch_ext_set_embd_token(b, x, e)) && llama_batch_ext_set_pos(b, x, p) && set_output(b, x, true) &&
              (t.row < 0 || llama_batch_ext_set_tree(b, x, t.row, t.par));
     }
     if (!ok || llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) != 0) {
@@ -69,10 +71,17 @@ static values run(llama_context * ctx, const std::vector<token> & toks, const va
     }
     llama_batch_ext_free(b);
     values out;
+    const int n_embd = llama_model_n_embd_out(llama_get_model(ctx));
     for (size_t i = 0; i < toks.size(); i++) {
         const float * f = hidden ? llama_get_embeddings_ith(ctx, i) : llama_get_logits_ith(ctx, i);
         out.emplace_back(f, f + (hidden ? n_embd : n_vocab));
     }
+    return out;
+}
+
+static values embed(const llama_model * m, const std::vector<token> & toks) {
+    values out(toks.size(), std::vector<float>(llama_model_n_embd(m)));
+    for (size_t i = 0; i < toks.size(); i++) llama_model_get_tok_embd_rows(m, &toks[i].id, 1, out[i].data());
     return out;
 }
 
@@ -119,7 +128,7 @@ int main(int argc, char ** argv) {
 
     {
         llama_model   * ma = load(argv[1], 0, cut, gpu(1)), * mb = load(argv[1], cut, -1, gpu(2));
-        n_embd = llama_model_n_embd_inp(mb);
+        const bool ids = cut <= llama_model_layer_last_token(mb);
         llama_context * a  = context(ma, true, false), * b = context(mb, false, false);
         double d = 0;
         int32_t pos = 0;
@@ -133,7 +142,9 @@ int main(int argc, char ** argv) {
             if (llama_model_rope_type(model) == LLAMA_ROPE_TYPE_NONE && pos + (int32_t) some > llama_model_n_ctx_train(model)) break;
             const auto   toks = chain(random_ids(some), pos);
             pos += (int32_t) some;
-            const values h = run(a, toks, nullptr, true), got = run(b, toks, &h), want = run(whole, toks);
+            auto first = toks;
+            if (llama_model_layer_last_token(mb) < 0) for (auto & t : first) t.id = 0;   // no layer reads them
+            const values e = embed(mb, toks), h = run(a, first, &e, true, true), got = run(b, toks, &h, ids), want = run(whole, toks);
             for (size_t i = 0; i < got.size(); i++) d = std::max(d, diff(got[i], want[i]));
         }
         printf("split at %d of %d: %s", cut, llama_model_n_layer(model), !a || !b ? "refused" : d == 0 ? "the same bit for bit" : "DIFFERENT");

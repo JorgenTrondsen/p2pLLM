@@ -444,5 +444,7 @@ async fn main() -> anyhow::Result<()> {
             _ = tokio::signal::ctrl_c() => n.leave(),
         }
     }
+    n.to_work(In::Stop);
+    let _ = n.worker.map(|h| h.join()); // it frees its GPU memory before the program ends
     Ok(())
 }

@@ -28,19 +28,18 @@ fn f32s(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()
 }
 
-/// One thread's zstd contexts, for hidden states of `streams` rows of `width` values
+/// One thread's zstd contexts, for rows of `width` values
 pub struct Coder {
     width: usize,
-    streams: usize,
     c: zstd::bulk::Compressor<'static>,
     d: zstd::bulk::Decompressor<'static>,
 }
 
 impl Coder {
-    pub fn new(width: usize, streams: usize) -> anyhow::Result<Self> {
+    pub fn new(width: usize) -> anyhow::Result<Self> {
         let mut c = zstd::bulk::Compressor::new(-100)?; // hardly a match searched
         c.set_parameter(CParameter::LiteralCompressionMode(ParamSwitch::Enable))?;
-        Ok(Coder { width, streams, c, d: zstd::bulk::Decompressor::new()? })
+        Ok(Coder { width, c, d: zstd::bulk::Decompressor::new()? })
     }
 
     pub fn encode(&mut self, rows: &[f32], exact: bool) -> Vec<u8> {
@@ -75,9 +74,8 @@ impl Coder {
         [&out[..], &more, coded].concat()
     }
 
-    /// the n hidden states encode made b of
+    /// the n rows encode made b of
     pub fn decode(&mut self, b: &[u8], n: usize, exact: bool) -> anyhow::Result<Vec<f32>> {
-        let n = n * self.streams;
         let len = n * self.width;
         if exact {
             ensure!(b.len() == 4 * len, "{} bytes for {len} exact values", b.len());
@@ -110,7 +108,7 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let mut c = Coder::new(1024, 1).unwrap();
+        let mut c = Coder::new(1024).unwrap();
         let mut v: Vec<f32> = (0..20480).map(|i| ((i as f32) * 0.37).sin() * (1.0 + (i / 1024) as f32)).collect();
         (v[5], v[6], v[7], v[8]) = (1e5, f32::NEG_INFINITY, f32::NAN, -0.0);
         let b = c.encode(&v, true);
@@ -133,10 +131,6 @@ mod tests {
         assert!(limits.iter().zip(&got).all(|(&x, y)| (x - y).abs() <= error(x)), "{:?}", &got[..15]);
         let zeros = c.encode(&[0.0; 1024], false); // no median to count steps of
         assert_eq!(c.decode(&zeros, 1, false).unwrap(), [0.0; 1024]);
-        let mut c = Coder::new(1024, 4).unwrap(); // each stream has its own step
-        let b = c.encode(&v, false);
-        let got = c.decode(&b, 5, false).unwrap();
-        assert!((9..v.len()).all(|i| (v[i] - got[i]).abs() <= 0.36 * (1 + i / 1024) as f32 / STEPS));
     }
 
     #[test]
